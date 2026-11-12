@@ -1,47 +1,84 @@
 [project]
 name = "GameSnap"
-version = "0.2.2"
+version = "0.3.0"
 authors = [
     { name = "Hankso", email = "hankso@gmail.com" }
 ]
-license = { text = "MIT License" }
+readme = "README.md"
+license = "MIT"
 description = "Backup and restore files by taking snapshots incrementally like git"
-requires-python = ">=3.11"
-urls.repository = "https://github.com/hankso/gamesnap"
+requires-python = ">=3.12"
 dependencies = [
     "psutil",
     "textual",
+    "pystray",
+    "msgpack",
     "keyboard",
     "watchdog",
     "ttkbootstrap",
     "backports.zstd; python_version < '3.14'",
 ]
 
-[dependency-groups]
-dev = [
-    "viztracer",
-    "textual-dev",
-    "nuitka-reporter",
-]
-extra = [
+[project.urls]
+Source = "https://github.com/hankso/gamesnap"
+Download = "https://github.com/hankso/gamesnap/releases"
+Changelog = "https://github.com/hankso/gamesnap/blob/main/README.md#changelog"
+
+[project.scripts]
+GameSnap = "GSnap:main"
+
+[project.gui-scripts]
+GameSnapGUI = "GSnap:main"
+
+[project.optional-dependencies]
+tui = [
     "json_repair",
     "rich-pixels",
     "rich-argparse",
+]
+
+[dependency-groups]
+dev = [
+    "ty",
+    "ruff",
+    "viztracer",
+    "textual-dev",
+    "nuitka-reporter",
 ]
 build = [
     "nuitka",
     "ImageIO",
 ]
 
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets]
+sdist.exclude = ["uv.lock", ".github"]
+wheel.include = ["GSnap.py", "GSnap.png"]
+
 [tool.uv.sources]
 nuitka-reporter = { git = "https://github.com/Bingdom/Nuitka-Compile-Report-Parser" }
 
+[tool.ruff]
+line-length = 120
+lint.select = ["E", "F", "B", "UP"]
+lint.ignore = ["B010"]
+
 [tool.poe]
-executor = { type = "uv", group = ["dev", "extra"] }
+executor = { type = "uv", extra = "tui", group = "dev" }
 
 [tool.poe.tasks.run]
 help = "Entry point"
 script = "GSnap:main"
+
+[tool.poe.tasks.lint]
+help = "Check code and static type"
+sequence = [
+    { cmd = "ruff check GSnap.py" },
+    { cmd = "ty check GSnap.py" }
+]
 
 [tool.poe.tasks.textual]
 help = "Debug with textual dev mode"
@@ -71,7 +108,7 @@ sequence = [
 [tool.poe.tasks.build]
 help = "Build APP with nuitka"
 cmd = "nuitka GSnap.py"
-executor = { exact = true, no-group = "dev", group = ["extra", "build"] }
+executor = { extra = "tui", no-group = "dev", group = "build", exact = true }
 
 [tool.poe.tasks.build-gui]
 help = "Build GUI with nuitka (Windows Only)"
@@ -82,7 +119,7 @@ default = "pass"
     case = "win32"
     env = { SUBSYSTEM = "GUI" }
     cmd = "nuitka GSnap.py $POE_EXTRA_ARGS"
-    executor = { exact = true, no-group = "dev", group = ["extra", "build"] }
+    executor = { extra = "tui", no-group = "dev", group = "build", exact = true }
 
 [tool.poe.tasks.view-build]
 help = "View build report"
@@ -95,6 +132,7 @@ sequence = [
 [tool.poe.tasks.dist]
 help = "Build and pack and test"
 sequence = [
+    { cmd = "uv build --no-create-gitignore" },
     { script = "GSnap:run_test" },
     { sequence = ["build $POE_EXTRA_ARGS", "build-gui $POE_EXTRA_ARGS"] },
     { script = "GSnap:run_pack" }

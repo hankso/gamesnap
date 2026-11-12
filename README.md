@@ -12,8 +12,6 @@ GameSnap 是一个单文件 Python 应用（`GSnap.py`），用于游戏存档�
 - 跨平台：Windows / Linux / macOS（Python ≥ 3.11）
 - 界面语言：内置中英文，可自己编写 `lang-*.json` 扩展
 
----
-
 ## 功能
 
 - **增量快照**：文件按 MD5 前 16 位哈希存为 blob，相同内容只存一份
@@ -23,14 +21,12 @@ GameSnap 是一个单文件 Python 应用（`GSnap.py`），用于游戏存档�
   - 全局快捷键（默认 `Ctrl+Alt+N` 新建 / `Ctrl+Alt+T` 启停 / `Ctrl+Alt+D` 删除最新）
   - 跟随游戏进程：检测游戏是否运行，自动启停（需配置游戏进程名称）
 - **截图留档**：创建快照时自动截取游戏窗口（需配置游戏进程名称）
-- **多种界面**：桌面 GUI、终端 TUI、单命令 CLI
+- **多种界面**：桌面 GUI、终端 TUI、命令行 CLI
 - **HTTP API**：内置 HTTP 服务器，简化版 JSON-RPC 远程调用
 - **自动更新**：`update` 子命令从 GitHub Releases 或任意 URL 检查升级
-- **通配符过滤**：`includes *.py;*.md`、`excludes *.bin` 精确控制备份范围
+- **支持通配符过滤**：`includes *.py;*.md`、`excludes *.bin` 精确控制备份范围
 - **Steam 创意工坊**：`modman` 子命令列出 / 下载 / 同步 / 整理 Workshop 模组（自动安装 SteamCMD）
-- **EZ Auto Backup 兼容**：可直接导入 `GAMELIST.ERAB` 游戏预设
-
----
+- **兼容 EZ Auto Backup**：可直接导入 `GAMELIST.ERAB` 游戏预设
 
 ## 安装
 
@@ -49,15 +45,13 @@ git clone https://github.com/hankso/gamesnap
 cd gamesnap
 
 # 使用 uv
-uv sync
+uv sync --all-extras
 uv run GSnap.py --help
 
 # 或使用 pip
 python -m pip install .
 python GSnap.py --help
 ```
-
----
 
 ## 快速开始
 
@@ -67,7 +61,9 @@ GameSnap gui
 GameSnap tui
 
 # 2. 无界面后台运行
-GameSnap daemon --pid --log ./log.txt
+GameSnap daemon start --log ./log.txt
+GameSnap daemon status
+GameSnap daemon stop
 
 # 3. 手动创建快照（打印文件信息）
 GameSnap create -v
@@ -78,40 +74,40 @@ GameSnap summary --size
 # 5. 恢复指定快照（默认恢复到记录中的原始目录，并同步删除多余文件）
 GameSnap restore /path/to/20260401-001644-123456.zstd
 
-# 6. 导出分享快照（并行 deflated zip 压缩）
+# 6. 导出分享快照（并行 deflated zip 压缩，系统原生解压）
 GameSnap export /path/to/20260401-001644-123456.zstd ./share.zip
 
 # 7. 删除指定快照（自动清理多余的 blob 文件）
 GameSnap delete /path/to/20260401-001644-123456.zstd
 
-# 8. 指定配置文件启动（默认程序同目录 `config.json`）
+# 8. 指定配置文件启动（默认使用程序同目录的 `config.json`）
 GameSnap <command> --config /path/to/custom.json
 
-# 9. 导入 EZAB 预设
+# 9. 导入 EZ Auto Backup 预设
 GameSnap <command> --preset /path/to/GAMELIST.ERAB <GAME>
 
 # 10. 手动覆盖参数
-GameSnap <command>                  \
-    --param compress_STORAGE=true   \ # 参数名忽略大小写
-    --param watchdog_enabled        \ # bool 类型参数可省略 `=true`
-    --param incs="*.bin;*.dat"      \ # 支持别名简写
-    --param bdir="C:\path/to\bdir"    # 兼容 slash 和 backslash
+GameSnap <command>             \
+    -D compress_STORAGE=false  \ # 参数名忽略大小写
+    -D watchdog_enabled        \ # bool 类型参数可省略 `=true`
+    -D incs="*.bin;*.dat"      \ # 支持别名简写
+    -D bdir="C:\path/to\bdir"    # 兼容 slash 和 backslash
 ```
 
 | 选项 | 说明 |
 |---|---|
 | `-v, --verbose` | 增加日志细节 |
-| `-c, --console {show,hide,auto}` | 控制终端窗口显隐（Windows） |
+| `-m, --console {show,hide,auto}` | 控制终端窗口显隐（Windows） |
 | `-s, --serial` | 禁用并发，单线程处理文件 |
-| `--config PATH` | 指定配置文件 |
-| `--preset FILE GAME` | 从 EZAB 预设文件加载指定游戏的存档目录与进程名 |
-| `--param KEY[=VAL] ...` | 手动覆盖参数 |
+| `-c, --config PATH` | 指定配置文件 |
+| `-P, --preset FILE GAME` | 从 EZAB 预设文件加载指定游戏的存档目录与进程名 |
+| `-D KEY[=VAL] ...` | 手动覆盖参数 |
 
 | 命令 | 说明 |
 |---|---|
 | `gui` | 图形用户界面（默认命令） |
 | `tui [--css PATH...]` | 终端用户界面（textual） |
-| `daemon [--log PATH] [--pid PATH]` | 无界面后台运行，配合配置文件中的定时/监控/热键任务 |
+| `daemon [start \| status \| stop] [--log PATH] [--pid PATH]` | 无界面后台运行，配合配置文件中的定时/监控/热键任务 |
 | `create` | 手动创建一次快照 |
 | `restore RECORD [MEMBER...] [--sdir DIR]` | 恢复快照；`MEMBER` 可按相对路径过滤部分文件 |
 | `export RECORD OUTPUT` | 将快照打包为 zip（内含原始目录结构 + 截图） |
@@ -152,8 +148,6 @@ GameSnap update --url https://example.com/gamesnap/
 GameSnap update --gen ./dist/
 ```
 
----
-
 ## 配置说明
 
 默认配置文件为程序同目录下的 `config.json`，JSON 字段与短别名等价（HTTP API / 命令行均可用别名）：
@@ -180,8 +174,6 @@ GameSnap update --gen ./dist/
 | `compress_storage` | `comp` | 大文件使用 zstd 压缩存储 | `true` |
 | `current_language` | `lang` | 界面语言（`en` / `zh`，可放 `lang-xx.json` 扩展） | `en` |
 
----
-
 ## 快照存储结构
 
 ```
@@ -194,8 +186,6 @@ backup_directory/
 ```
 
 > 同一备份目录内所有快照共享 `blob/`，删除快照时仅回收无引用的 blob
-
----
 
 ## HTTP API
 
@@ -223,8 +213,6 @@ fetch('http://localhost:9999/apis', {
 }).then(res => res.json()).then(console.log);
 ```
 
----
-
 ## 性能表现
 
 ### 测试环境
@@ -243,7 +231,7 @@ fetch('http://localhost:9999/apis', {
 - **工具**：
   1. Windows 资源管理器自带复制粘贴
   2. `robocopy /NS /NC /NFL /NDL /E /XO /MT:16`
-  3. GameSnap create --param compress_storage=true or false
+  3. GameSnap create -D compress_storage=true or false
 
 ### 全量备份
 
@@ -262,8 +250,6 @@ fetch('http://localhost:9999/apis', {
 | Windows 资源管理器 | 235 s | 1500 MB | 重拷体积翻倍 |
 | robocopy `/XO /MT:16` | 3 s | 762 MB | 原始文件被覆盖 |
 | GameSnap | 13 s | 145 MB | 压缩与否耗时接近，保留变更前快照 |
-
----
 
 ## 开发者指南
 
@@ -290,7 +276,7 @@ fetch('http://localhost:9999/apis', {
 
 ```bash
 # 依赖组 dev（调试）/ extra（可选）/ build（打包）
-uv sync --all-groups
+uv sync --all-groups --all-extras
 
 # 安装 poe（可选）
 uv tool install poethepoet # 安装到 uv tool dir
@@ -300,10 +286,10 @@ uvx --from poethepoet poe  # 或者从 uv cache dir 临时运行
 poe run         # 入口 GSnap:main
 poe textual     # textual-dev 热重载调试 TUI
 poe console     # textual 日志控制台
-poe trace       # viztracer 性能追踪 → build/trace.json.gz
+poe trace       # viztracer 性能追踪  → build/trace.json.gz
 poe view-trace  # 可视化追踪结果
-poe build       # nuitka 打包 onefile
-poe view-build  # 渲染并查看 nuitka 编译 report.html
+poe build       # nuitka 打包 onefile → build/report.xml
+poe view-build  # 渲染并查看编译报告  → build/report.html
 ```
 
 ### 打包（Nuitka）
@@ -320,7 +306,7 @@ nuitka GSnap.py                           # 默认生成 onefile 或 app (macOS)
 set SUBSYSTEM=CUI && nuitka GSnap.py      # cmd 环境变量写法 → GameSnap.exe
 $env:SUBSYSTEM = "GUI"; & nuitka GSnap.py # pwsh环境变量写法 → GameSnapGUI.exe
 
-# 或使用 poe 自动处理环境变量与依赖组
+# 或使用 poe 自动处理环境变量与依赖组（v0.1.3+）
 poe build
 poe build-gui
 ```
@@ -329,15 +315,14 @@ poe build-gui
 
 - Python ≥ 3.11（使用 `tomllib`）
 - Python 3.14+ 使用内置 `compression.zstd`, 旧版本回退 `backports.zstd`
-- Windows only: `winsound`, `winreg`, PE 头解析区分 CUI/GUI 子系统
-- Unix only: `pty` 伪终端支持
+- Unix only: `pty` 伪终端支持, `fcntl` 文件锁
+- Windows only: `winsound`, `winreg`, `msvcrt`, PE 头解析区分 CUI/GUI 子系统
 
----
-
-## 历史
+## 历史 {#changelog}
 
 | 版本 | 变更 |
 |---|---|
+| v0.3.0 | 新增系统托盘图标，优化 SnapRecord 数据结构 |
 | v0.2.2 | GUI/TUI/Daemon 支持运行时切换 `config.json` |
 | v0.2.1 | 支持文件名通配符过滤 |
 | v0.2.0 | SnapRecord 改为存储目录树以节省空间 |
@@ -346,6 +331,8 @@ poe build-gui
 | v0.1.2 | 新增终端 UI（textual）与 pyproject.toml |
 | v0.1.1 | 新增图形 UI（tkinter），nuitka 打包 |
 | v0.1.0 | 快照引擎与 argparse 命令行 |
+
+> `pyproject.toml` 中的版本号 `version` 为单一数据源，可手动或使用 `uv version --bump` 修改，测试/构建/编译时均从该文件同步版本号。
 
 ## 作者与许可
 

@@ -1,30 +1,11 @@
 #!/usr/bin/env python3
-# coding=utf-8
 #
 # File: GSnap.py
 # Author: Hankso
 # Webpage: https://github.com/hankso
 # Time: 2026/4/1 0:16:44
 #
-# Versions:
-#   v0.2.2: add support to switch between configs
-#   v0.2.1: add filename filter like --includes *.py;*.md or --excludes *.bin
-#   v0.2.0: SnapRecord: storage tree instead of paths to save space
-#   v0.1.4: add support to self-update from url or github repo
-#   v0.1.3: add modman and daemon mode and tested on linux
-#   v0.1.2: add Terminal UI (textual) and pyproject.toml
-#   v0.1.1: add Graphical UI (tkinter) and build with nuitka
-#   v0.1.0: add snapshot engine and CLI by argparse
-#
-# Notes for packaging:
-#   On Linux:           apt install gcc upx ccache patchelf python3-tk (or upx-ucl)
-#   On Windows:         choco install upx
-#   For GUI mode:       nuitka GSnap.py
-#   For CUI on cmd:     set SUBSYSTEM=CUI && nuitka GSnap.py
-#   For CUI on pwsh:    $env:SUBSYSTEM = "CUI"; & nuitka GSnap.py
-#   Use uv dep-group:   uv run --no-group dev --group build nuitka GSnap.py
-#   Changed in v0.1.3:  use `poe` to run commands defined in pyproject.toml
-#   Output file and folder name must match pyproject.toml:project.name
+# Notes: --output-filename/folder-name must match pyproject.toml:project.name
 #
 # nuitka-project: --mode=onefile
 # nuitka-project: --remove-output
@@ -38,20 +19,28 @@
 # nuitka-project: --include-package=rich._unicode_data
 # nuitka-project: --include-package-data=ttkbootstrap.assets
 # nuitka-project: --include-data-files=pyproject.toml=./
-# nuitka-project: --include-data-files=icon.png=./
+# nuitka-project: --include-data-files=GSnap.png=./
+#
+# nuitka-project: --nofollow-import-to=PIL.TiffPImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.WebPImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.GifImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.BlpImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.DdsImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.EpsImagePlugin
+# nuitka-project: --nofollow-import-to=PIL.PdfParser
 #
 # nuitka-project-if: {OS} == 'Darwin':
 #    nuitka-project: --mode=app
-#    nuitka-project: --macos-app-icon=icon.png
+#    nuitka-project: --macos-app-icon=GSnap.png
 # nuitka-project-if: {OS} != 'Darwin' and __import__('shutil').which('upx') is not None:
 #    nuitka-project: --enable-plugin=upx
 #    nuitka-project: --onefile-no-compression
 # nuitka-project-if: {OS} == 'Windows' and os.getenv('SUBSYSTEM', 'CUI') == 'CUI':
 #    nuitka-project: --windows-console-mode=force
-#    nuitka-project: --windows-icon-from-ico=icon.png
+#    nuitka-project: --windows-icon-from-ico=GSnap.png
 # nuitka-project-if: {OS} == 'Windows' and os.getenv('SUBSYSTEM', 'CUI') == 'GUI':
 #    nuitka-project: --windows-console-mode=attach
-#    nuitka-project: --windows-icon-from-ico=icon.png
+#    nuitka-project: --windows-icon-from-ico=GSnap.png
 #    nuitka-project: --output-filename=GameSnapGUI
 #    nuitka-project: --output-folder-name=GameSnapGUI
 #    nuitka-project: --report=build/report-gui.xml
@@ -59,22 +48,31 @@
 # built-in
 import os
 import re
+import bz2
 import csv
 import sys
+import enum
 import json
+import lzma
+import math
 import time
+import zlib
 import queue
+import types
 import atexit
 import ctypes
+import random
 import signal
 import shutil
 import struct
 import typing
 import fnmatch
+import gettext
 import hashlib
-import pathlib
 import inspect
 import logging
+import pathlib
+import tarfile
 import tomllib
 import zipfile
 import argparse
@@ -88,75 +86,110 @@ import http.server
 import dataclasses
 import configparser
 import tkinter as tk
+import urllib.parse
 import urllib.request
-from io import BufferedWriter
+import ctypes.wintypes
+from io import BufferedWriter, TextIOWrapper, StringIO
+from stat import filemode
 from tkinter import font, filedialog, simpledialog, messagebox
 from datetime import datetime
+from importlib import metadata, import_module
 from contextlib import suppress, contextmanager
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-# required: psutil keyboard textual watchdog ttkbootstrap
+# required: psutil msgpack pystray keyboard textual watchdog ttkbootstrap
 import psutil
+import msgpack
 import keyboard
 import textual.app
+import textual.widgets
+import watchdog.events
 import watchdog.observers
 import ttkbootstrap as ttk
-import textual.events as tte
-import textual.widgets as ttw
-import textual.containers as ttc
 from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageGrab
 from rich import print as rprint
+from pystray import Icon, Menu, MenuItem
 from rich.align import Align as RichAlign
-from rich.logging import RichHandler
+from rich.logging import Text as RichText, RichHandler
 from ttkbootstrap.widgets.scrolled import ScrolledText
-
-# optional: backports.zstd, rich-pixels, rich-argparse, json_repair
-try:
-    from compression import zstd    # python 3.14+
-except Exception:
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
     from backports import zstd
+if typing.TYPE_CHECKING:
+    import textual.events
+    import textual.screen
+    import textual.widget
+    import textual.message
+    import textual.binding
+    import textual.reactive
+    import textual.containers
+    import textual.coordinate
+
+
+def try_import(name: str) -> types.ModuleType | None:
+    with suppress(ImportError):
+        return import_module(name)
+
+
+# optional: rich-pixels, rich-argparse, json_repair
+if typing.TYPE_CHECKING:
+    import rich_argparse, json_repair, winsound, winreg, msvcrt, fcntl, pty  # noqa: E401
 try:
     from rich_pixels import Pixels as RichPixels
-except Exception:
+except ImportError:
     RichPixels = None
-try:
-    from rich_argparse import RichHelpFormatter
-except Exception:
-    RichHelpFormatter = None
-try:
-    import json_repair
-except Exception:
-    json_repair = None
-try:
-    import winsound                 # windows only
-except Exception:
-    winsound = None
-try:
-    import winreg                   # windows only
-except Exception:
-    winreg = None
-try:
-    import pty                      # unix only
-except Exception:
-    pty = None
+rich_argparse = try_import('rich_argparse')     # noqa: F811
+json_repair = try_import('json_repair')         # noqa: F811
+winsound = try_import('winsound')               # noqa: F811 windows only
+winreg = try_import('winreg')                   # noqa: F811 windows only
+msvcrt = try_import('msvcrt')                   # noqa: F811 windows only
+fcntl = try_import('fcntl')                     # noqa: F811 posix only
+pty = try_import('pty')                         # noqa: F811 posix only
 
 
 class Path(pathlib.Path):
     '''Wrapping on pathlib.Path to ensure posix flavour __str__'''
     def __str__(self) -> str:
-        return super().__str__().replace(self._flavour.sep, '/')
+        return super().__str__().replace(os.path.sep, '/')
 
     def mkdirp(self, mode=0o777) -> typing.Self:
         return self.mkdir(mode, parents=True, exist_ok=True) or self
 
     def touchp(self, mode=0o666) -> typing.Self:
-        return self.parent.mkdirp().touch(mode, exist_ok=True) or self
+        return self.parent.mkdirp() and self.touch(mode, exist_ok=True) or self
 
 
-def abspath(path: str | Path) -> Path:
+def abspath(path: typing.Any) -> Path:
     '''Expand environ vars and user home directory and resolve the path'''
     return Path(os.path.expandvars(str(path).strip('\'" \n\r\t'))).expanduser().resolve()
+
+
+def getmeta(root: str | Path = '.') -> tuple[str, str, str, str, str]:
+    '''Load metadata from dist-info or pyproject.toml'''
+    with suppress(metadata.PackageNotFoundError, KeyError):
+        meta: dict = metadata.metadata('gamesnap').json     # case insensitive
+        for key in ('author', 'maintainer'):
+            if key in meta or (email := key + '_email') in meta:
+                k, v = (key in meta) - (email in meta), f'{meta.get(key)} <{meta.get(email)}>'
+                authors = {-1: meta.get(email, ''), 1: meta.get(key, '')}.get(k, v)
+                break
+        else:
+            authors = ''
+        urls = {i.split(', ')[0].lower(): i.split(', ')[-1] for i in meta.get('project_url', [])}
+        return meta['name'], meta['version'], authors, meta.get(
+            'summary', meta.get('description', '')
+        ), urls.get('source', urls.get('repository', next(iter(urls.values()), '')))
+    with suppress(OSError, KeyError), open(abspath(root) / 'pyproject.toml', 'rb') as f:
+        meta = tomllib.load(f)['project']
+        desc = meta.get('description', '')
+        urls = {k.lower(): v for k, v in meta.get('urls', {}).items()}
+        return meta['name'], meta['version'], ', '.join(
+            f'{author.get("name", "")} <{author.get("email", "")}>'
+            for author in meta.get('authors', meta.get('maintainers', []))
+        ), desc, urls.get('source', urls.get('repository', next(iter(urls.values()), '')))
+    return Path(__file__).stem, '0.0.0', 'UNKNOWN', '', ''
 
 
 try:
@@ -167,100 +200,153 @@ try:
 except Exception:
     ONEFILE = False
     BASEDIR = DATADIR = abspath(__file__).parent
-ICOFILE = DATADIR / 'icon.png'
-CFGFILE = BASEDIR / 'config.json'
-WINDOWS = platform.system() == 'Windows'
 POOLMAP = True
-try:
-    with open(DATADIR / 'pyproject.toml', 'rb') as f:
-        data = tomllib.load(f)['project']
-    PROJECT = data['name']
-    VERSION = data['version']
-    AUTHORS = ', '.join(
-        f'{author.get("name", "")} <{author.get("email", "")}>'
-        for author in data['authors']
-    )
-    DESCSTR = data.get('description', '')
-    REPOURL = data.get('urls', {}).get('repository', '')
-except Exception:
-    PROJECT, VERSION, AUTHORS = Path(__file__).stem, '0.0.0', 'UNKNOWN'
-    DESCSTR = REPOURL = ''
+BUFSIZE = int(getattr(shutil, 'COPY_BUFSIZE', 1024 * 1024))
+ICOFILE, CFGFILE = DATADIR / 'GSnap.png', BASEDIR / 'config.json'
+WINDOWS, MACOSYS = platform.system() == 'Windows', platform.system() == 'Darwin'
+PROJECT, VERSION, AUTHORS, DESCSTR, REPOURL = getmeta(DATADIR)
 APPINFO = (PROJECT, f'v{VERSION}', f'by {AUTHORS}')
 
-logger = logging.getLogger(PROJECT)
-logger.propagate = False
-logger.setLevel('DEBUG')
-logger.addHandler(RichHandler(
-    omit_repeated_times=False, show_path=False,
-    markup=True, rich_tracebacks=True, tracebacks_show_locals=True,
-    log_time_format=lambda dt: f'[{dt.strftime("%X.%f")[:12]}]'  # HH:MM:SS.%3f
-))
 
-
-def ensure_utf8():
+@functools.cache
+def getlogger() -> logging.Logger:
     '''
     Rich output usually contains unicode thus requires UTF-8 IO encoding.
     On legacy windows or piped stdout/stderr, rich.console.Console will
     try to catch UnicodeError and suggest PYTHONIOENCODING=utf-8.
-    This function fix encoding without depending on environment variables.
+    Here we fix encoding without depending on environment variables.
     Also validate that nuitka compiled this program with python flag -u.
     '''
     for stream in (sys.stdout, sys.stderr):
-        with suppress(AttributeError):
-            if stream.encoding and stream.encoding.lower() != 'utf-8':
-                stream.reconfigure(encoding='utf-8', errors='replace')
-            buffered = isinstance(stream.buffer, BufferedWriter)
-            if ONEFILE and buffered:
-                logger.error(f'{stream.name.upper()}: {stream.buffer}', file=stream)
+        if isinstance(stream, TextIOWrapper) and stream.encoding.lower() != 'utf-8':
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        buffered = isinstance(getattr(stream, 'buffer', None), BufferedWriter)
+        if ONEFILE and buffered:
+            rprint(f'{stream.name.upper()}: {stream.buffer}', file=stream)
+    logger = logging.getLogger(PROJECT)
+    logger.propagate = False
+    logger.setLevel('DEBUG')
+    logger.handlers.clear()
+    logger.addHandler(RichHandler(
+        omit_repeated_times=False, show_path=False,
+        markup=True, rich_tracebacks=True, tracebacks_show_locals=True,
+        log_time_format=lambda dt: RichText(f'[{dt.strftime("%X.%f")[:12]}]')  # HH:MM:SS.%3f
+    ))
+    return logger
 
 
-ensure_utf8()
+logger = getlogger()
 
 
-def load(path: Path) -> dict:
+def truthy(it: typing.Iterable) -> typing.Iterable: return filter(None, it)
+
+
+def load(path: str | Path) -> typing.Any:
     '''Deserialize data from file to a dict'''
-    if path.suffix == '.zstd':
-        with suppress(Exception), zstd.open(path, 'r') as f:
-            return json.load(f)
-    else:
+    path = abspath(path)
+    if path.suffix == '.json':
         with suppress(Exception), open(path, encoding='utf-8') as f:
             return json_repair.load(f) if json_repair else json.load(f)
+    else:
+        with suppress(Exception), (zstd.open if path.suffix == '.zstd' else open)(path, 'rb') as f:
+            data = f.read()
+            if data.startswith((b'{', b'[')) and data.endswith((b'}', b']')):
+                return json.loads(data)
+            return msgpack.unpackb(data)
     return {}
 
 
-def dump(data: dict, path: Path) -> Path:
+def dump(data: dict, path: str | Path) -> Path:
     '''Serialize data as a binary stream and write to file'''
-    if path.suffix == '.zstd':
-        enc = json.JSONEncoder(default=str, separators=(',', ':'))
-        with zstd.open(path.touchp(), 'wb') as f:
-            for chunk in enc.iterencode(data):
-                f.write(chunk.encode())
-    else:
-        with open(path.touchp(), 'w', encoding='utf-8') as f:
+    path = abspath(path)
+    path.parent.mkdirp()
+    if path.suffix == '.json':
+        with open(path, 'w', encoding='utf-8') as f:
             json.dump(data, f, default=str, ensure_ascii=False, indent=2)
+    else:
+        with (zstd.open if path.suffix == '.zstd' else open)(path, 'wb') as f:
+            msgpack.pack(data, f, default=str)
     return path
 
 
 @contextmanager
-def tailf(path: Path, intv: float = 0.1, create: bool = True) -> threading.Event:
+def tailf(path: str | Path, intv: float = 0.2) -> typing.Generator[Path, None, None]:
     '''Watch a file and print new lines like `tail -f`'''
-    def wrapper(evt) -> None:
-        with open(path, encoding='utf-8') as f:
-            f.seek(0, 2)
-            while not evt.wait(intv):
-                if line := f.readline():
-                    rprint(line, file=sys.__stdout__, end='')
-    stop = threading.Event()
-    task = threading.Thread(target=wrapper, args=(stop, ), name='tail-f', daemon=True)
+    stop, trdy, path = threading.Event(), threading.Event(), abspath(path)
+    stream, errors = sys.__stderr__ or sys.__stdout__ or StringIO(), []
+
+    def close(f: TextIOWrapper | None) -> None:
+        with suppress(Exception):
+            f and f.close()
+
+    def tprint(f: TextIOWrapper, b: str = '', o: bool = False) -> str:
+        while not stop.is_set() and (chunk := f.read(BUFSIZE)):
+            b += chunk
+        for line in b.splitlines(True):
+            if line[-1] not in '\n\r\x00\x0b\x0c\u2028':
+                if not o:
+                    return line
+                line += '\n'
+            rprint(f'{path}: {line}', end='', flush=True, file=stream)
+        return ''
+
+    def wrapper() -> None:
+        try:
+            f = open(path, encoding='utf-8', errors='replace')
+            f.seek(0, os.SEEK_END)
+            st = os.fstat(f.fileno())
+            ino, size = st.st_ino, st.st_size
+        except OSError as e:
+            if not isinstance(e, FileNotFoundError):
+                errors.append(e)
+            f, ino, size = None, 0, 0
+        data = ''
+        trdy.set()
+        try:
+            while not stop.is_set():
+                stop.wait(intv)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    st = None
+                if f is None or st is None or st.st_ino != ino:
+                    if f is not None:   # rotated
+                        data = tprint(f, data, True)
+                        f = close(f)
+                    if st is None:      # deleted
+                        continue
+                    try:
+                        f = open(path, encoding='utf-8', errors='replace')
+                        f.seek(0, os.SEEK_END)
+                        st = os.fstat(f.fileno())
+                        ino, size = st.st_ino, st.st_size
+                    except OSError as e:
+                        logger.error(str(e), exc_info=e)
+                        f = close(f)
+                        continue
+                if size > st.st_size:   # truncated
+                    f.seek(0)
+                    data = ''
+                size = st.st_size
+                data = tprint(f, data)
+            f and tprint(f, data + f.read(), True)
+        except Exception as e:
+            if not isinstance(e, UnicodeDecodeError):
+                logger.error(str(e), exc_info=e)
+        finally:
+            close(f)
+    task = threading.Thread(target=wrapper, name=f'tailf:{path}', daemon=True)
+    task.start()
     try:
-        if not path.is_file() and create:
-            path.touchp()
-        if path.is_file():
-            task.start()
-        yield stop
+        if not trdy.wait(3):
+            raise TimeoutError(f'Failed to open {path}')
+        if errors:
+            raise errors[0]
+        yield path
     finally:
         stop.set()
-        task.is_alive() and task.join(intv * 2)
+        task.is_alive() and task.join(max(intv * 4, 1))
+        task.is_alive() and logger.error(f'Failed to stop {task.name}')
 
 
 def pidof(target: str) -> int:
@@ -358,10 +444,10 @@ def console(show: bool, title: str = '') -> bool:
         if not kernel32.AllocConsole():
             return False
     try:
-        for fd in [0, 1, 2]:
+        for fd in (0, 1, 2):
             with suppress(OSError):
                 os.close(fd)
-        sys.stdin = open('CONIN$', 'r', encoding='utf-8')
+        sys.stdin = open('CONIN$', encoding='utf-8')
         sys.stdout = open('CONOUT$', 'w', encoding='utf-8')
         sys.stderr = open('CONOUT$', 'w', encoding='utf-8')
         kernel32.SetConsoleCP(65001)                # UTF-8
@@ -399,7 +485,7 @@ def browse(path: str | Path | None = None, start: bool = False) -> None:
             exec_result('explorer', '/select,', str(path).replace('/', os.sep))
         elif path.is_dir():
             exec_result('explorer', '/root,', str(path).replace('/', os.sep))
-    elif platform.system() == 'Darwin':
+    elif MACOSYS:
         exec_result('open', '' if start else '-R', path)
     elif xdg := shutil.which('xdg-open'):
         exec_result(xdg, path if start else path.parent)
@@ -411,8 +497,22 @@ def capture(pid: int | str) -> Image.Image | None:
     '''Take screenshot of the specified prorgam id or name'''
     search = pidof(pid) if isinstance(pid, str) else pid
     if not WINDOWS:
-        return ImageGrab.grab(all_screens=True)  # FIXME: find window bbox
-    hwnds: [int, tuple[int, tuple[int, int, int, int]]] = {}
+        bbox = None
+        if xdotool := shutil.which('xdotool'):
+            for wid in re.findall(r'\d+', exec_result(
+                xdotool, 'search', *(['--pid', pid] if isinstance(pid, str) else [pid])
+            )):
+                with suppress(OSError, ValueError):
+                    return ImageGrab.grab(window=int(wid))
+                geo = dict(re.findall(r'(\w+)=(\d+)', exec_result(
+                    xdotool, 'getwindowgeometry', '--shell', wid
+                )))
+                with suppress(KeyError, ValueError):
+                    x, y, w, h = [int(geo[k]) for k in ('X', 'Y', 'WIDTH', 'HEIGHT')]
+                    bbox = (x, y, x + w, y + h)
+                    break
+        return ImageGrab.grab(bbox=bbox, all_screens=True)
+    hwnds: dict[int, tuple[int, tuple[int, int, int, int]]] = {}
     user32, gdi32, wtypes = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.wintypes
 
     @ctypes.WINFUNCTYPE(wtypes.BOOL, wtypes.HWND, wtypes.LPARAM)
@@ -423,7 +523,7 @@ def capture(pid: int | str) -> Image.Image | None:
         xyxy = x1, y1, x2, y2 = (rect.left, rect.top, rect.right, rect.bottom)
         valid = user32.IsWindowVisible(hwnd) and (x2 - x1) > 1 and (y2 - y1) > 1
         if pid.value == search and valid:
-            hwnds[hwnd] = [pid.value, xyxy]
+            hwnds[hwnd] = (pid.value, xyxy)
         return True
     awareness()
     user32.EnumWindows(callback, 0)
@@ -453,7 +553,7 @@ def capture(pid: int | str) -> Image.Image | None:
     obj = gdi32.CreateDIBSection(mem, ctypes.byref(hdr), 0, ctypes.byref(ptr), None, 0)
     gdi32.SelectObject(mem, obj)
     user32.PrintWindow(hwnd, mem, 2)
-    buf = ctypes.string_at(ptr.value, size[0] * size[1] * 4)
+    buf = ctypes.string_at(ptr.value, size[0] * size[1] * 4) if ptr.value else b''
     img = Image.frombuffer('RGB', size, buf, 'raw', 'BGRX', 0, 1)
     gdi32.DeleteObject(obj)
     gdi32.DeleteDC(mem)
@@ -470,13 +570,17 @@ def relpath(path: str | Path, other: str | Path = BASEDIR) -> Path:
 
 
 @contextmanager
-def poolmap(ntask: int | typing.Iterable[typing.Any] = -1) -> typing.Callable[..., typing.Iterator]:
+def poolmap(
+    ntask: int | typing.Iterable = -1
+) -> typing.Generator[typing.Callable[..., typing.Iterator | list], None, None]:
     '''Run tasks in parallel with ThreadPoolExecutor'''
     if not isinstance(ntask, int):
-        ntask = len(ntask) if hasattr(ntask, '__len__') else -1
-    if POOLMAP and (ntask < 0 or ntask > os.cpu_count()):
+        ntask = len(ntask) if isinstance(ntask, typing.Sized) else -1
+    if POOLMAP and (ntask < 0 or ntask > (os.cpu_count() or 8)):
         e = ThreadPoolExecutor(thread_name_prefix='poolmap')
         m = e.map
+    elif not ntask:
+        e, m = None, lambda *a, **k: list()
     else:
         e, m = None, lambda *a, **k: list(map(*a))
     try:
@@ -486,30 +590,7 @@ def poolmap(ntask: int | typing.Iterable[typing.Any] = -1) -> typing.Callable[..
 
 
 @contextmanager
-def pidfile(path: str | Path | None, singleton: bool = True) -> None:
-    '''Write current process id to a file and ensure singleton'''
-    if not path:
-        yield
-        return
-    path = abspath(path).touchp()
-    with suppress(OSError, ValueError, psutil.NoSuchProcess, psutil.AccessDenied), open(path) as f:
-        last, this = psutil.Process(int(f.read())), psutil.Process(os.getpid())
-        # different version of executables could cause singleton violation
-        # FIXME: do NOT just compare argv[0]
-        if last.cmdline()[0] == this.cmdline()[0] and singleton:
-            raise RuntimeError('Already running')
-    with open(path, 'w') as f:
-        f.write(str(os.getpid()))
-    func = atexit.register(lambda p=path: p.unlink(missing_ok=True))
-    try:
-        yield
-    finally:
-        atexit.unregister(func)
-        func()
-
-
-@contextmanager
-def redirect(path: str | Path | None, stderr: bool = True, tee: bool = False) -> None:
+def redirect(path: str | Path | None, stderr: bool = True, tee: bool = False) -> typing.Generator:
     '''Temporary IO stream redirection to a file'''
     if not path:
         yield
@@ -517,9 +598,10 @@ def redirect(path: str | Path | None, stderr: bool = True, tee: bool = False) ->
     path = abspath(path).touchp()
     origin = (sys.stdout, sys.stderr)
     try:
-        sys.stdout = sys.stderr = open(path, 'w', buffering=1, encoding='utf-8')
+        sys.stdout = open(path, 'w', buffering=1, encoding='utf-8')
+        sys.stderr = sys.stdout if stderr else origin[1]
         if tee:
-            with tailf(path, create=False):
+            with tailf(path):
                 yield
         else:
             yield
@@ -532,13 +614,17 @@ def redirect(path: str | Path | None, stderr: bool = True, tee: bool = False) ->
 def strftime(dt: datetime | int | float | None = None, fmt: str = '%F %X') -> str:
     '''Convert datetime or seconds since epoch to formatted string'''
     if isinstance(dt, (int, float)):
+        if not math.isfinite(dt):
+            dt = time.time()
+        while dt >= 1e11:   # ms/us/ns -> s
+            dt /= 1e3
         dt = datetime.fromtimestamp(dt)
     elif not isinstance(dt, datetime):
         dt = datetime.now()
     return dt.strftime(fmt)
 
 
-def awareness() -> bool:
+def awareness() -> bool | None:
     '''Enable process DPI awareness on Windows and return True if success'''
     if not WINDOWS:
         return False
@@ -552,40 +638,75 @@ def awareness() -> bool:
         return ctypes.windll.user32.SetProcessDPIAware() == 1
 
 
-def play_sound(snd: int | str | Path = 0, dtms: int = 300) -> None:
-    '''Play wav file or sound alias or beep at specified frequency'''
-    if not hasattr(play_sound, 'backends'):
-        play_sound.backends = (ps, bp) = ([], [])
-        if winsound:                            # Windows
-            ps.append(lambda s: winsound.PlaySound(s, winsound.SND_ASYNC | winsound.SND_FILENAME))
-            bp.append(lambda f, d: winsound.Beep(int(f), d))
-        if ffplay := shutil.which('ffplay'):    # ffmpeg
-            ps.append(lambda s: exec_command(ffplay, '-nodisp', '-autoexit', s))
-        if afplay := shutil.which('afplay'):    # MacOS
-            ps.append(lambda s: exec_command(afplay, s))
-            bp.append(lambda f, d: exec_result(afplay, '/System/Library/Sounds/Glass.aiff'))
-        if paplay := shutil.which('paplay'):    # Linux PulseAudio
-            ps.append(lambda s: exec_command(paplay, s))
-        if aplay := shutil.which('aplay'):      # Linux ALSA
-            ps.append(lambda s: exec_command(aplay, '-q', s))
-        if beep := shutil.which('beep'):        # Linux beep
-            bp.append(lambda f, d: exec_result(beep, '-f', f, '-l', d))
-        if play := shutil.which('play'):        # Linux sox
-            bp.append(lambda f, d: exec_result(
-                play, '--no-show-progress', '--null', '--channels', '1',
-                'synth', d / 1000, 'sine', f
+class SoundContext:
+    @classmethod
+    @functools.cache
+    def singleton(cls) -> 'SoundContext': return cls()
+
+    def __init__(self):
+        self._proc: subprocess.Popen | None = None
+        self._lock = threading.Lock()
+        plays: list[typing.Callable[[str | Path], subprocess.Popen | None]] = []
+        beeps: list[typing.Callable[[int, int], str | None]] = []
+        if winsound:                                                    # Windows
+            plays.append(lambda s, w=winsound: w.PlaySound(str(s), w.SND_ASYNC | w.SND_FILENAME))
+            beeps.append(lambda f, d, w=winsound: w.Beep(f, d))
+        if ffplay := shutil.which('ffplay'):                            # ffmpeg
+            plays.append(lambda s: exec_command(ffplay, '-nodisp', '-autoexit', s))
+        if paplay := shutil.which('paplay'):                            # Linux PulseAudio
+            plays.append(lambda s: exec_command(paplay, s))
+        if aplay := shutil.which('aplay'):                              # Linux ALSA
+            plays.append(lambda s: exec_command(aplay, '-q', s))
+        if mbeep := shutil.which('mbeep'):                              # Linux/MacOS mbeep
+            beeps.append(lambda f, d: exec_result(mbeep, '-f', f, '-t', d))
+        if play := shutil.which('play'):                                # Linux/MacOS sox
+            beeps.append(lambda f, d: exec_result(
+                play, '-q', '-n', '-c', '1', 'synth', d / 1000, 'sine', f
             ))
-        bp.append(lambda f, d: print('\a', end='', flush=True))     # terminal bell
+        if afplay := shutil.which('afplay'):                            # MacOS
+            plays.append(lambda s: exec_command(afplay, s))
+            beeps.append(lambda *_: exec_result(afplay, '/System/Library/Sounds/Glass.aiff'))
+        if beep := shutil.which('beep'):                                # Linux beep
+            beeps.append(lambda f, d: exec_result(beep, '-f', f, '-l', d))
+        if sys.stdout.isatty():
+            beeps.append(lambda *_: print('\a', end='', flush=True))    # terminal bell
+        self._plays, self._beeps = plays, beeps
+
+    def play(self, snd: str | Path) -> None:
+        '''Play wav file or sound alias'''
+        with self._lock:
+            if self._proc and self._proc.poll() is None:
+                self._proc.terminate()
+            self._proc = None
+        for play in self._plays:
+            with suppress(OSError, subprocess.SubprocessError):
+                with self._lock:
+                    self._proc = play(snd)
+                break
+
+    def beep(self, freq: int, dtms: int) -> None:
+        '''Beep at specified frequency for specified duration'''
+        for beep in self._beeps:
+            with suppress(OSError, subprocess.SubprocessError):
+                beep(freq, dtms)
+                break
+
+
+def play_sound(snd: int | float | str | Path = 0, dtms: int = 300) -> None:
+    '''Play wav file or sound alias or beep at specified frequency'''
+    ctx = SoundContext.singleton()
     if isinstance(snd, (int, float)):
-        if isinstance(snd, int) and snd > 0 and snd < 89:           # MIDI Note
-            snd = 440 * pow(2, (snd - 69) / 12)                     # to frequency
+        if isinstance(snd, int) and snd > 0 and snd < 89:       # MIDI Note
+            freq = 440 * pow(2, (snd - 69) / 12)                # to frequency
+        else:
+            freq = snd
         if dtms <= 0:
             return logger.error('Duration must be positive number')
         if snd <= 0:
             return logger.error('Frequency must be positive')
-        if winsound and (snd < 37 or snd > 32767):
+        if winsound and (freq < 37 or freq > 32767):
             return logger.error('Frequency must be in [37 ~ 32767]')
-        return play_sound.backends[1][0](int(snd), int(dtms)) and None
+        return ctx.beep(int(freq), int(dtms))
     path = abspath(str(snd))
     if isinstance(snd, str) and winsound:
         if snd.lower().startswith('mb_') and hasattr(winsound, snd.upper()):
@@ -594,16 +715,10 @@ def play_sound(snd: int | str | Path = 0, dtms: int = 300) -> None:
             return winsound.PlaySound(snd, winsound.SND_ASYNC | winsound.SND_ALIAS)
         if not path.is_file():
             return winsound.PlaySound(snd, winsound.SND_ASYNC | winsound.SND_APPLICATION)
-    if not path.is_file() or not play_sound.backends[0]:
-        return
-    if isinstance(proc := play_sound.backends[0][0](path), subprocess.Popen):
-        last = getattr(play_sound, 'proc', None)
-        if last and last.poll() is None:
-            last.terminate()
-        play_sound.proc = proc
+    path.is_file() and ctx.play(path)
 
 
-def size_format(size: int, sep: str = ' ', dem: int = 2, exp: int = 1024) -> str:
+def size_format(size: int | float, sep: str = ' ', dem: int = 2, exp: int = 1024) -> str:
     '''Convert size in bytes to human-readable string'''
     for unit in ' KMGT':
         if size < exp:
@@ -612,51 +727,79 @@ def size_format(size: int, sep: str = ' ', dem: int = 2, exp: int = 1024) -> str
     return f'{size:.{dem}f}{sep}PB'
 
 
-def tree_mtime(root: str | Path, mtime: float = 0) -> float:
-    '''Recursively get the newest modified time under the tree'''
-    stack = deque([abspath(root)])
-    while stack:
-        with suppress(OSError), os.scandir(stack.pop()) as it:
-            for e in it:
-                mtime = max(mtime, e.stat().st_mtime)   # cached per entry
-                if e.is_dir(follow_symlinks=False):     # avoid recursion
-                    stack.append(e.path)
-    return mtime
+def tree_stat(
+    root: str | Path, init: float = 0, attr: str = 'mtime',
+    func: typing.Callable[[float, float], float] = max, **k
+) -> float:
+    '''Recursively get the attribute from stat result under the tree'''
+    if not attr.startswith('st_'):
+        attr = 'st_' + attr
+    for _, stat in walk_filter(root, **k, stat=True):
+        init = func(init, getattr(stat, attr))
+    return init
 
 
-def tree_files(root: str | Path, level: int = -1) -> typing.Iterator[str]:
-    '''List files like `ls -lh` + `tree -Dh`'''
+def tree_files(root: str | Path, level: int = -1, unpack: bool = False) -> typing.Iterator[str]:
+    '''List files like `ls -lh` + `tree -Dh` with case-folded, dir-first and deep-first.'''
     try:
         path = abspath(root)
         st = path.stat()
     except OSError:
         return
-    stack = deque([(path.name, path, path.is_dir(), st.st_mode, st.st_size, st.st_mtime, '', 1, 0)])
+
+    def isdir(s: Path | os.DirEntry) -> tuple[bool | dict, str]:
+        isdir = s.is_dir() if isinstance(s, Path) else s.is_dir(follow_symlinks=False)
+        path = str(s) if isinstance(s, Path) else s.path
+        if not unpack or isdir:
+            return isdir, path
+        tree, recs, mtime = {}, {}, s.stat().st_mtime
+        if zipfile.is_zipfile(path):
+            with PZipFile(path) as zf:
+                recs = zf.filelist
+        elif tarfile.is_tarfile(path):
+            with tarfile.open(path) as tf:
+                recs = tf.getmembers()
+        for rec in recs:
+            node, name = tree, getattr(rec, 'name', getattr(rec, 'filename', ''))
+            for part in truthy(name.split('/')):
+                node = node.setdefault(part, {'': [0o40755, 0, mtime, True, part]})
+            name = name.casefold()
+            if isinstance(rec, zipfile.ZipInfo):
+                mtime = datetime(*rec.date_time).timestamp()
+                node[''] = [rec.external_attr >> 16, rec.file_size, mtime, not rec.is_dir(), name]
+            elif isinstance(rec, tarfile.TarInfo):
+                node[''] = [(rec.mode or 0) & 0x7FFF, rec.size, rec.mtime, not rec.isdir(), name]
+        return (tree.get('.', tree) if len(tree) == 1 else tree), path
+
+    stack = deque([(path.name, st.st_mode, st.st_size, st.st_mtime, *isdir(path), '', 1, 0)])
     while stack:
-        name, path, is_dir, mode, size, mtime, prefix, last, depth = stack.pop()
+        name, mode, size, mtime, ctx, path, prefix, last, depth = stack.pop()
         conn = ('└── ' if last else '├── ') if depth else ''
-        sstr, tstr = size_format(size), strftime(mtime)
-        yield f'{os.path.stat.filemode(mode)} {sstr:>9s} {tstr} {prefix}{conn}{name}'
-        if not is_dir or depth >= level >= 0:
+        yield f'{filemode(mode)} {size_format(size):>9s} {strftime(mtime)} {prefix}{conn}{name}'
+        if not ctx or depth >= level >= 0:
             continue
-        prefix += ('    ' if last else '│   ') if depth else ''
+        prefix, depth = prefix + ('    ' if last else '│   ') if depth else '', depth + 1
+        if isinstance(ctx, dict):
+            for i, p in enumerate(sorted(truthy(ctx), key=lambda p: ctx[p][''][-2:], reverse=True)):
+                stack.append((p, *ctx[p][''][:3], ctx[p], '', prefix, not i, depth))
+            continue
         with suppress(OSError), os.scandir(path) as it:
             for i, e in enumerate(
-                sorted(it, key=lambda e: (e.is_dir(), e.name.lower()), reverse=True)
+                sorted(it, key=lambda e: (not e.is_dir(), e.name.casefold()), reverse=True)
             ):
                 st = e.stat()
                 stack.append((
-                    e.name, e.path, e.is_dir(follow_symlinks=False),
-                    st.st_mode, st.st_size, st.st_mtime, prefix, not i, depth + 1
+                    e.name, st.st_mode, st.st_size, st.st_mtime, *isdir(e), prefix, not i, depth
                 ))
 
 
 def exec_command(*a, **k) -> subprocess.Popen:
     '''Execute command and return the unstopped process'''
-    return subprocess.Popen(list(map(str, a)), **{
+    kw: dict[str, typing.Any] = {
         'text': True, 'encoding': 'utf-8',
         'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT, **k
-    })
+    }
+    return subprocess.Popen(list(map(str, a)), **kw)
 
 
 def exec_result(*a, timeout: int | None = None, **k) -> str:
@@ -674,14 +817,13 @@ def line_buffer(*cmd, check: bool = True, force: bool = True, **k) -> typing.Ite
     '''Execute command and force stdout to be line buffered using PTY'''
     tpl = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
     k.setdefault('bufsize', 1)
-    if force and pty is not None:                           # unix pty
+    if force and pty is not None:                           # posix pty
         mfd, sfd = pty.openpty()
-        with subprocess.Popen(list(map(str, cmd)), **{
-            **k, 'stdout': sfd, 'stderr': subprocess.STDOUT, 'pass_fds': [sfd]
-        }) as proc, os.fdopen(mfd, 'r', buffering=1, encoding='utf-8') as fobj:
+        k.update(stdout=sfd, pass_fds=[sfd])
+        with exec_command(*cmd, **k) as proc, os.fdopen(mfd, buffering=1, encoding='utf-8') as fobj:
             os.close(sfd)
             try:
-                yield from filter(None, map(lambda t: tpl.sub('', t.rstrip()), fobj))
+                yield from truthy(map(lambda t: tpl.sub('', t.rstrip()), fobj))
             except OSError as e:
                 if e.errno != 5:  # EIO is treated as EOF
                     raise
@@ -700,21 +842,35 @@ def line_buffer(*cmd, check: bool = True, force: bool = True, **k) -> typing.Ite
         elif stdbuf := shutil.which('stdbuf'):              # coreutils
             cmd = [stdbuf, '-oL', *cmd]
         with exec_command(*cmd, **k) as proc:
-            yield from filter(None, map(lambda t: tpl.sub('', t.rstrip()), proc.stdout))
+            yield from truthy(map(lambda t: tpl.sub('', t.rstrip()), proc.stdout or []))
     if (rc := proc.poll()) and check:
         raise subprocess.CalledProcessError(rc, proc.args)
 
 
-def walk_filter(root: str | Path, incs: str = '', excs: str = '') -> typing.Iterator[Path]:
+if typing.TYPE_CHECKING:
+    @typing.overload
+    def walk_filter(
+        root: str | Path, incs: str = '', excs: str = '', stat: typing.Literal[False] = ...
+    ) -> typing.Iterator[Path]: ...
+
+    @typing.overload
+    def walk_filter(
+        root: str | Path, incs: str = '', excs: str = '', stat: typing.Literal[True] = ...
+    ) -> typing.Iterator[tuple[Path, os.stat_result]]: ...
+
+
+def walk_filter(
+    root: str | Path, incs: str = '', excs: str = '', stat: bool = False
+) -> typing.Iterator[Path | tuple[Path, os.stat_result]]:
     '''Glob files recursively and filter and yield Path'''
-    itpl = '|'.join(map(fnmatch.translate, filter(None, set(incs.split(';')))))
-    etpl = '|'.join(map(fnmatch.translate, filter(None, set(excs.split(';')))))
+    itpl = '|'.join(map(fnmatch.translate, truthy(set(incs.split(';')))))
+    etpl = '|'.join(map(fnmatch.translate, truthy(set(excs.split(';')))))
     inc = re.compile(itpl, re.IGNORECASE).match if itpl else lambda n: True
     exc = re.compile(etpl, re.IGNORECASE).match if etpl else lambda n: False
     path = abspath(root)
     if path.is_file():
         if inc(path.name) and not exc(path.name):
-            yield path
+            yield (path, path.stat()) if stat else path
         return
     if not path.is_dir():
         return
@@ -723,18 +879,153 @@ def walk_filter(root: str | Path, incs: str = '', excs: str = '') -> typing.Iter
     #      dirs[:] = [d for d in dirs if not exc(d)]
     #      yield from (Path(root + '/' + fn) for fn in files if inc(fn) and not exc(fn))
     # Method B (faster)
-    stack = deque([path])
+    stack = deque([str(path)])
     while stack:
         with suppress(OSError), os.scandir(stack.pop()) as it:
             for e in it:
                 if e.is_file(follow_symlinks=False) and inc(e.name) and not exc(e.name):
-                    yield Path(e.path)
+                    yield (Path(e.path), e.stat()) if stat else Path(e.path)
                 elif e.is_dir(follow_symlinks=False) and not exc(e.name):
                     stack.append(e.path)
 
 
 def cached_property(func: typing.Callable) -> functools.cached_property:
-    return functools.wraps(func)(functools.cached_property(func))
+    wrapper = functools.cached_property(func)
+    return wrapper if typing.TYPE_CHECKING else functools.wraps(func)(wrapper)
+
+
+class PIDFile:
+    '''Write current process id to a file and enforce singleton'''
+    READONLY = -1       # lock then unlock
+    MULTIPLE = 0        # try to lock and write
+    SINGLETON = 1       # lock then write or die
+
+    if msvcrt:
+        def _lock(s, m=msvcrt): (os.lseek(s._fd, 0, os.SEEK_SET), m.locking(s._fd, m.LK_NBLCK, 1))
+        def _unlock(s, m=msvcrt): (os.lseek(s._fd, 0, os.SEEK_SET), m.locking(s._fd, m.LK_UNLCK, 1))
+    elif fcntl:
+        def _lock(s, m=fcntl): m.flock(s._fd, m.LOCK_EX | m.LOCK_NB)
+        def _unlock(s, m=fcntl): m.flock(s._fd, m.LOCK_UN)
+    else:
+        _lock = _unlock = None
+
+    def __init__(self, path: str | Path | None, mode: int = SINGLETON, error: bool = True):
+        self._fd, self._mode = -1, mode if mode == self.READONLY else int(bool(mode))
+        self._pid, self.path, self.owner = os.getpid(), None, 0
+        if self._lock is None:
+            if error:
+                raise RuntimeError('No suitable lock mechanism')
+            else:
+                logger.error('No suitable lock mechanism')
+        for p in self._find(None if path is None else abspath(path)):
+            with suppress(OSError):
+                self._fd, self.path = self._open(p), p
+                break
+        else:
+            if error:
+                raise OSError('No suitable directory for PID file')
+            if self._mode != self.READONLY:
+                logger.error('No suitable directory for PID file')
+
+    def _find(self, path: Path | None, name: str = f'{PROJECT}.pid') -> typing.Iterator[Path]:
+        if path is not None:
+            if not path.exists():
+                path.parent.mkdirp()
+            elif path.is_dir():
+                path /= name
+            yield path
+            return
+        if 'PROGRAMDATA' in os.environ:
+            yield abspath(os.environ['PROGRAMDATA']) / name
+        if 'LOCALAPPDATA' in os.environ:
+            yield abspath(os.environ['LOCALAPPDATA']) / name
+        yield Path(tempfile.gettempdir()) / name
+
+    def _open(self, path: Path, mode: int = 0o666) -> int:
+        if self._mode == self.READONLY:
+            return os.open(path, os.O_CREAT | os.O_RDONLY, mode)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOINHERIT', 0)
+        fd = os.open(path, flags, mode)
+        try:
+            if (st := os.fstat(fd)).st_size < 2:
+                os.ftruncate(fd, 2)             # fresh created, allocate at least 2 bytes
+            if (st.st_mode & mode) != mode:
+                os.fchmod(fd, mode) if hasattr(os, 'fchmod') else os.chmod(path, mode)
+        except OSError:
+            os.close(fd)
+            raise
+        return fd
+
+    def _read(self) -> int:
+        with suppress(OSError, ValueError):
+            os.lseek(self._fd, 1, os.SEEK_SET)  # skip first byte for lock
+            return int(os.read(self._fd, 64).decode('ascii', 'replace').strip())
+        return 0
+
+    owned = property(lambda self: self.owner == self._pid)
+    opened = property(lambda self: self._fd != -1 and self._lock is not None)
+
+    def close(self, *_, clean: bool | None = None) -> None:
+        if self._fd != -1:
+            with suppress(OSError):
+                os.ftruncate(self._fd, 2)
+                os.lseek(self._fd, 1, os.SEEK_SET)
+                os.write(self._fd, b'0')
+            os.close(self._fd)                  # unlocked
+            self._fd = -1
+        if self.path and ((self._mode > 0 and self.owned) if clean is None else clean):
+            with suppress(OSError):
+                self.path.unlink(missing_ok=True)
+
+    def lock(self, timeout: float = 1, interval: float = 0.1) -> bool:
+        end = time.monotonic() + timeout
+        while self.opened:
+            with suppress(OSError):
+                self._lock()        # ty: ignore[not-callable]
+                self.owner = self._pid
+                return True
+            if time.monotonic() >= end:
+                break
+            time.sleep(interval)
+        self.owner = self._read() if self.opened else 0
+        return False
+
+    def unlock(self) -> None:
+        if self.opened:
+            with suppress(OSError):
+                self._unlock()      # ty: ignore[not-callable]
+        self.owner = 0
+
+    def __repr__(self) -> str:
+        if self._mode == self.READONLY and not self.owned:
+            self.owner = self._read()
+        msg = 'locked' if self.owned else (f'PID {self.owner}' if self.owner else 'unlocked')
+        return f'<{self.__class__.__name__} at {self.path} {msg}>'
+
+    def __enter__(self) -> typing.Self:
+        if self._fd < 0 and self.path:          # reopened
+            try:
+                self._fd = self._open(self.path)
+            except OSError:
+                if self._mode > 0:
+                    raise
+        if not self.opened:
+            return self
+        if not self.lock(0):                    # non blocking
+            if self._mode > 0:
+                raise RuntimeError(f'Already running: PID {self.owner}')
+            logger.warning(f'Already running: PID {self.owner}')
+        elif self._mode == self.READONLY:
+            self.unlock()
+        else:
+            os.ftruncate(self._fd, 2)           # clear old pid
+            os.lseek(self._fd, 1, os.SEEK_SET)
+            os.write(self._fd, str(self._pid).encode('ascii'))
+            with suppress(OSError):
+                os.fsync(self._fd)              # flush new pid
+        return self
+
+    __exit__ = __del__ = close
 
 
 class PZipFile(zipfile.ZipFile):
@@ -742,36 +1033,50 @@ class PZipFile(zipfile.ZipFile):
     Patching on zipfile.ZipFile and zipfile._ZipWriteFile to add support for
     parallel compression and serial writing of pre-compressed data.
     '''
-    class EmptyCompressor:
+    class _EmptyCompressor:
         def compress(self, data: bytes) -> bytes: return data
         def flush(self) -> bytes: return b''
-    _empty = EmptyCompressor()
+    _empty = _EmptyCompressor()
 
-    def writefile(self, zinfo: zipfile.ZipInfo, fin: str | Path | bytes | typing.BinaryIO) -> None:
-        comp = zipfile._get_compressor(zinfo.compress_type, zinfo._compresslevel) or self._empty
-        data, crc, size, close = b'', 0, 0, False
-        if isinstance(fin, (bytes, bytearray)):
-            crc = zipfile.crc32(fin)
-            size = len(fin)
-            data = comp.compress(fin)
-        elif isinstance(fin, (str, Path)):
-            fin = open(fin, 'rb')
-            close = True
-        if hasattr(fin, 'read'):
-            while buf := fin.read(shutil.COPY_BUFSIZE):
-                crc = zipfile.crc32(buf, crc)
+    def writefile(self, zinfo: zipfile.ZipInfo, obj: str | Path | bytes | typing.BinaryIO) -> None:
+        level = getattr(zinfo, '_compresslevel', self.compresslevel)
+        if zinfo.compress_type == zipfile.ZIP_DEFLATED:
+            if level is None:
+                level = zlib.Z_DEFAULT_COMPRESSION
+            comp = zlib.compressobj(level, zlib.DEFLATED, -15)
+        elif zinfo.compress_type == zipfile.ZIP_BZIP2:
+            comp = bz2.BZ2Compressor(level) if level is not None else bz2.BZ2Compressor()
+        elif zinfo.compress_type == zipfile.ZIP_LZMA:
+            comp = lzma.LZMACompressor()
+        else:
+            comp = self._empty
+        data, crc, size, stream = b'', 0, 0, None
+        if isinstance(obj, bytes):
+            crc = zlib.crc32(obj)
+            size = len(obj)
+            data = comp.compress(obj)
+        elif isinstance(obj, (str, Path)):
+            stream = open(obj, 'rb')
+        else:
+            stream = obj
+        if hasattr(stream, 'read'):
+            while buf := stream.read(BUFSIZE):
+                crc = zlib.crc32(buf, crc)
                 size += len(buf)
                 data += comp.compress(buf)
-            close and fin.close()
+            stream != obj and stream.close()
         data += comp.flush()
-        with self._lock, self.open(zinfo, mode='w') as fout:
-            fout._compressor = self._empty          # skip compression
+        with self._lock, self.open(zinfo, mode='w') as fout:    # ty: ignore[missing-attribute]
+            setattr(fout, '_compressor', self._empty)           # skip compression
             fout.write(data)
-            fout._crc, fout._file_size = crc, size  # fix crc and size
+            setattr(fout, '_crc', crc)                          # fix crc and size
+            setattr(fout, '_file_size', size)
 
 
 class IOMixin:
     __excludes__ = ()
+    if typing.TYPE_CHECKING:
+        __dataclass_fields__: typing.ClassVar[dict[str, dataclasses.Field[typing.Any]]] = {}
 
     @cached_property
     def __aliases__(self) -> dict:
@@ -792,15 +1097,17 @@ class IOMixin:
         for field in dataclasses.fields(self):
             if field.name != key:
                 continue
-            if callable(field.type):
+            if callable(field.type):                    # one specific data type
                 val = field.type(val)
-            if 'ge' in field.metadata:
+            if 'ge' in field.metadata and isinstance(val, (int, float)):
                 val = max(field.metadata['ge'], val)
-            if 'le' in field.metadata:
+            if 'le' in field.metadata and isinstance(val, (int, float)):
                 val = min(field.metadata['le'], val)
         super().__setattr__(key, val)
 
-    def asdict(self) -> dict:
+    def asdict(self, exclude: bool = True) -> dict:
+        if not exclude:
+            return dataclasses.asdict(self)
         return {k: v for k, v in dataclasses.asdict(self).items() if k not in self.__excludes__}
 
     def dump(self, path: Path) -> Path: return dump(self.asdict(), path)
@@ -816,11 +1123,11 @@ class IOMixin:
 
 @dataclasses.dataclass
 class SnapConfig(IOMixin):
-    path: Path   = ''
+    path: Path   = dataclasses.field(default_factory=Path)
     __excludes__ = ('path')
 
     @staticmethod
-    def _field(name: str, default: typing.Any = None, **k) -> dataclasses.Field:
+    def _field[T](name: str, default: T, **k) -> T:
         return dataclasses.field(default=default, metadata={'alias': name, **k})
 
     watchdog_enabled: bool = _field('watch', False)
@@ -829,37 +1136,31 @@ class SnapConfig(IOMixin):
     schedule_seconds: int  = _field('sintv', 10 * 60, ge=1)
     http_server_port: int  = _field('port', 9999, le=65535)
     preview_filepath: str  = _field('pimg', '')
-    includes_pattern: str  = _field('incs', '')  # join patterns with colon `;`
+    includes_pattern: str  = _field('incs', '')         # join patterns with colon `;`
     excludes_pattern: str  = _field('excs', '')
     source_directory: Path = _field('sdir', BASEDIR)
     backup_directory: Path = _field('bdir', BASEDIR.parent / 'snapshots')
     backup_max_count: int  = _field('bcnt', 50, ge=1)
+    syncwith_process: str  = _field('proc', '')
     sound_of_success: str  = _field('succ', 'SystemDefault')
     sound_of_failure: str  = _field('fail', 'SystemHand')
     hotkey_of_create: str  = _field('knew', 'ctrl+alt+n')
     hotkey_of_toggle: str  = _field('ktog', 'ctrl+alt+t')
     hotkey_of_delete: str  = _field('kdel', 'ctrl+alt+d')
-    syncwith_process: str  = _field('proc', '')
+    exit_system_tray: bool = _field('tray', True)
     compress_storage: bool = _field('comp', True)
     current_language: str  = _field('lang', 'en')
 
 
 @dataclasses.dataclass
 class SnapRecord(IOMixin):
-    type: str
-    sdir: Path
-    hdir: Path
-    size: int                = 0
-    fcnt: int                = 0
-    name: str                = ''
-    time: float              = dataclasses.field(default_factory=time.time)
-    tree: dict[str, dict]    = dataclasses.field(repr=False, compare=False, default_factory=dict)
     '''
     Layout of tree:
     {
         "folder": {
             "subfolder": {
-                "file": ["hashval", rsize, mtime],  # TODO: storage msgpack.packb(int(hashval, 16))
+                "file": ["blob", rsize, mtime],         # ver 1
+                "file": [hval, mtime, rsize, dsize],    # ver 2
                 ...
             },
             ...
@@ -867,156 +1168,220 @@ class SnapRecord(IOMixin):
         ...
     }
     '''
-    info: dict[str, list]    = dataclasses.field(repr=False, compare=False, default_factory=dict)
-    '''
-    Layout of info:
-    {
-        "folder/subfolder/file": [Path("/path/to/hashfile"), dsize, rsize, mtime],
-        ...
-    }
-    '''
-    view: Image.Image | None = dataclasses.field(repr=False, compare=False, default=None)
-    path: Path               = ''
 
-    __excludes__ = ('info', 'view', 'path')     # exclude from saving
+    class Type(enum.StrEnum):
+        WATCH = 'watch'
+        SCHED = 'sched'
+        HOTKEY = 'hotkey'
+        MANUAL = 'manual'
+
+    type: Type                                          # how the snapshot created
+    sdir: Path                                          # source directory
+    hdir: Path                                          # blob directory
+    size: int                = 0                        # total size of dst files
+    sraw: int                = 0                        # total size of raw files (added in ver 2)
+    fcnt: int                = 0                        # number of files in tree
+    name: str                = ''                       # custom name of snapshot
+    time: float              = dataclasses.field(default_factory=time.time)
+    tree: dict               = dataclasses.field(repr=False, compare=False, default_factory=dict)
+    view: Image.Image | None = dataclasses.field(repr=False, compare=False, default=None)
+    path: Path               = dataclasses.field(default_factory=Path)
+    __excludes__             = ('view', 'path')
+
+    def __getitem__(self, key: str) -> dict | list[int]:
+        node = self.tree
+        try:
+            for part in truthy(str(key).split('/')):
+                node = node[part]
+        except Exception:
+            raise KeyError(f'No file {key}') from None
+        return node
+
+    def __iter__(self) -> typing.Iterator[tuple[str, list[int]]]:
+        stack = deque([(iter(self.tree.items()), '')])
+        while stack:
+            it, base = stack[-1]
+            try:
+                part, node = next(it)
+            except StopIteration:
+                stack.pop()
+                continue
+            rel = base + ('/' if base else '') + part
+            if isinstance(node, dict):
+                stack.append((iter(node.items()), rel))
+            else:
+                yield rel, node
 
     @cached_property
     def flat(self) -> dict[str, list]:
-        '''
-        Layout of flat:
-        {
-            "folder/subfolder/file": ["hashval", rsize, mtime],
-            ...
-        }
-        '''
-        def dfs(root: dict, base: str, cache: dict) -> dict:
-            for part, node in root.items():
-                path = base + ('/' if base else '') + part
-                if isinstance(node, dict):
-                    dfs(node, path, cache)
-                else:
-                    cache[path] = node
-            return cache
-        return dfs(self.tree, '', {})
+        '''{ "folder/subfolder/file": [Path("/path/to/blob"), mtime, rsize, dsize], ... }'''
+        hdir = str(self.hdir) + '/'                     # do NOT use Path.__truediv__ which is slow
+        return {rel: [
+            Path(hdir + f'{node[0]:016x}{".zstd" if node[3] < node[2] else ''}')
+        ] + node[1:] for rel, node in self}
 
     @cached_property
     def dirs(self) -> dict[str, list]:
-        '''
-        Layout of dirs:
-        {
-            "folder/subfolder": [nfile, tsize, mtime],
-            ...
-        }
-        '''
-        def dfs(root: dict, base: str, cache: dict) -> tuple[dict, int, float]:
-            nfile = tsize = mtime = 0
+        '''{ "folder/subfolder": [nfile, max_mtime, total_rsize, total_dsize], ... }'''
+        # cache = {}
+        # for rel, (_, mtime, rsize, dsize) in self:
+        #     idx = rel.find('/')
+        #     while idx >= 0:
+        #         parent, idx = rel[:idx], rel.find('/', idx + 1)
+        #         if parent not in cache:
+        #             cache[parent] = [0, 0, 0, 0]
+        #         n, m, r, d = node = cache.setdefault(parent, [0, 0, 0, 0])
+        #         node[:] = [n + (idx < 0), max(m, mtime), r + rsize, d + dsize]
+        # return cache
+        def dfs(root: dict, base: str, cache: dict) -> tuple[dict, int, int, int]:
+            nfile = mtime = rsize = dsize = 0
             for part, node in root.items():
                 path = base + ('/' if base else '') + part
                 if isinstance(node, dict):
-                    s, m = dfs(node, path, cache)[1:]
+                    m, r, d = dfs(node, path, cache)[1:]
                 else:
-                    s, m = node[1:]
+                    m, r, d = node[1:]
                     nfile += 1
-                tsize, mtime = tsize + s, max(mtime, m)
+                mtime, rsize, dsize = max(mtime, m), rsize + r, dsize + d
             if base:
-                cache[base] = [nfile, tsize, mtime]
-            return cache, tsize, mtime
+                cache[base] = [nfile, mtime, rsize, dsize]
+            return cache, mtime, rsize, dsize
         return dict(sorted(dfs(self.tree, '', {})[0].items()))
+
+    @classmethod
+    def load(cls, path: Path, view: bool = False) -> typing.Self:
+        obj = super().load(path)
+        if view and (pimg := path.with_suffix('.jpg')).is_file():
+            obj.view = Image.open(pimg).copy()
+        if obj.fcnt and not obj.sraw and isinstance(next(iter(obj))[1][0], str):
+            sraw = 0
+            for _, node in obj:
+                sraw += node[1]
+                node[:] = [
+                    int(typing.cast(str, node[0]).split('.')[0], 16),
+                    int(node[2] * 1e6), node[1], 0
+                ]
+            obj.sraw = sraw                             # IOMixin.__setattr__ is slow
+        return obj
+
+    def dump(self, path: Path) -> Path:
+        self.view and self.view.save(path.with_suffix('.jpg'))
+        return super().dump(path)
 
 
 class SnapEngine:
     '''Engine to create, restore, export, delete and summary snapshots'''
     @classmethod
     def create(
-        cls, cfg: SnapConfig, type: str = 'manual', pid: int | None = None,
-        log: typing.Callable[[Path, float], None] | None = None
+        cls, cfg: SnapConfig, type: str | SnapRecord.Type = 'manual', pid: int | None = None,
+        log: typing.Callable[[str, float], None] | None = None
     ) -> Path:
         '''
         Create a snapshot
 
         Args:
             cfg (SnapConfig): provide sdir, bdir, comp, bcnt
-            type (str, optional): 'watch', 'sched', 'hotkey' or (default: 'manual')
+            type (str | SnapRecord.Type, optional): 'watch', 'sched', 'hotkey' or default 'manual'
             pid (int, optional): capture screenshot for specified process id
-            log (Callable[[Path, float], None], optional): callback to log progress
+            log (Callable[[str, float], None], optional): callback to log progress
 
         Returns:
             Path: record path to the created snapshot
         '''
-        view = capture(pid) if pid > 1 else None
-        snap = SnapRecord(type, cfg.sdir, cfg.bdir / 'blob')
-        snap.hdir.mkdirp()
-        if view and log:
-            log(f'Captured {view.size} for {pid}', 0)
-        files: dict[Path, tuple[str, int, int, int]] = {}
-        infos: dict[str, tuple[Path, int, int, int]] = {
-            k: v for s in cls.summary(cfg.bdir, True, first='size') for k, v in s.info.items()
+        try:
+            if (view := capture(pid) if pid and pid > 1 else None) and log:
+                log(f'Captured {view.size} for {pid}', 0)
+        except Exception:
+            view = None
+        snap = SnapRecord(SnapRecord.Type(type), cfg.sdir, cfg.bdir / 'blob', view=view)
+        hdir = str(snap.hdir.mkdirp()) + '/'
+        files: dict[Path, tuple[int, int, int, int]] = {}   # hval, mtime, rsize, dsize
+        hists: dict[str, tuple[Path, int, int, int]] = {    # blob, mtime, rsize, dsize
+            k: v for s in cls.summary(cfg.bdir, check=True)[::-1]
+            for k, v in s.flat.items() if s.sdir == snap.sdir
         }
-        log and log(f'Found {len(infos)} blob files', 0)
+        log and log(f'Found {len(hists)} blob files', 0)
 
-        def worker(src: Path) -> Path:
-            rpath = src.relative_to(snap.sdir)
-            stat = src.stat()
-            dst, dsize, rsize, mtime = infos.get(str(rpath), [None, 0, 0, 0])
-            if rsize == stat.st_size and mtime == stat.st_mtime:
-                pass
-            elif stat.st_size < 4096 or not cfg.comp:
-                with open(src, 'rb') as f:
-                    hasher = hashlib.file_digest(f, hashlib.md5)
-                    dst = snap.hdir / hasher.hexdigest()[:16]
-                with suppress(shutil.SameFileError, PermissionError):
-                    shutil.copy2(src, dst)
-                dsize = stat.st_size
+        def worker(src: Path, st: os.stat_result) -> Path:
+            rpath, mtime, rsize = src.relative_to(snap.sdir), st.st_mtime_ns // 1000, st.st_size
+            if (hist := hists.get(str(rpath))) is not None:
+                dst, *stat, dsize = hist
             else:
-                if src.is_symlink() or stat.st_nlink > 1:   # soft or hard link
-                    tmp = tempfile.NamedTemporaryFile(delete=False).name
-                else:
-                    tmp = snap.hdir / str(stat.st_ino)
+                dst, stat, dsize = Path(), [0, 0], 0
+            if stat == [mtime, rsize] and (not rsize or dsize):
+                pass
+            elif rsize < 4096 or not cfg.comp:  # small files or no compression
+                with open(src, 'rb') as f:
+                    hobj = hashlib.file_digest(f, hashlib.md5)
+                    dst = Path(hdir + hobj.hexdigest()[:16])
+                with suppress(OSError):
+                    shutil.copy2(src, dst)
+                dsize = rsize
+            elif rsize < BUFSIZE:               # medium files: load into memory
+                with open(src, 'rb') as f:
+                    raw = f.read()
+                rst = zstd.compress(raw)
+                if (dsize := min(len(rst), rsize)) < rsize:
+                    dst = Path(hdir + hashlib.md5(raw).hexdigest()[:16] + '.zstd')
+                    with suppress(OSError), open(dst, 'wb') as f:
+                        f.write(rst)
+                        shutil.copystat(src, dst)
+                else:                           # zstd compression is not effective
+                    dst = Path(hdir + hashlib.md5(raw).hexdigest()[:16])
+                    with suppress(OSError):
+                        shutil.copy2(src, dst)
+            else:                               # large files: chunk by chunk
+                tmp = tempfile.NamedTemporaryFile(delete=False, dir=snap.hdir).name
                 hobj = hashlib.md5()
-                # TODO: for small files: compress in memory with out tmp
                 with open(src, 'rb') as fin, zstd.open(tmp, 'wb') as fout:
-                    while buf := fin.read(shutil.COPY_BUFSIZE):
+                    while buf := fin.read(BUFSIZE):
                         hobj.update(buf)
                         fout.write(buf)
-                dst = snap.hdir / (hobj.hexdigest()[:16] + '.zstd')
-                with suppress(shutil.SameFileError, PermissionError):
-                    shutil.move(tmp, dst)
-                    shutil.copystat(src, dst)
-                dsize = dst.stat().st_size
-            files[rpath] = [dst.name, stat.st_size, stat.st_mtime, dsize]
+                if (dsize := min(os.path.getsize(tmp), rsize)) < rsize:
+                    dst = Path(hdir + hobj.hexdigest()[:16] + '.zstd')
+                    with suppress(OSError):
+                        shutil.move(tmp, dst)
+                        shutil.copystat(src, dst)
+                else:                           # zstd compression is not effective
+                    dst = Path(hdir + hobj.hexdigest()[:16])
+                    with suppress(OSError):
+                        os.unlink(tmp)
+                        shutil.copy2(src, dst)
+            files[rpath] = (int(dst.stem, 16), mtime, rsize, dsize)
             return rpath
 
-        paths = list(walk_filter(cfg.sdir, cfg.incs, cfg.excs))
-        snap.fcnt = len(paths)
+        paths = list(walk_filter(cfg.sdir, cfg.incs, cfg.excs, stat=True))
+        snap.fcnt, size, sraw = len(paths), 0, 0
         with poolmap(snap.fcnt) as pmap:
-            for i, rpath in enumerate(pmap(worker, paths), 1):
-                log and log(rpath, i / snap.fcnt)
+            for i, rpath in enumerate(pmap(worker, *zip(*paths, strict=True)), 1):
+                log and log(str(rpath), i / snap.fcnt)
         for rpath in sorted(files):
-            node, parts = snap.tree, rpath.parts
+            node, parts = snap.tree, rpath.parts or ['.']
             for part in parts[:-1]:
                 node = node.setdefault(part, {})
-            node[parts[-1]] = files[rpath][:-1]
-            snap.size += files[rpath][-1]
+            node[parts[-1]] = files[rpath]
+            size += files[rpath][-1]
+            sraw += files[rpath][-2]
+        snap.size, snap.sraw = size, sraw
         path = snap.dump(cfg.bdir / strftime(snap.time, '%Y%m%d-%H%M%S-%f.zstd'))
-        view and view.save(path.with_suffix('.jpg'))
         for s in cls.summary(cfg.bdir)[cfg.bcnt:]:
             cls.delete(s.path)
         return path
 
     @classmethod
     def restore(
-        cls, record: Path, member: list[str] = [], sdir: Path | None = None,
-        sync: bool = False, log: typing.Callable[[Path, float], None] | None = None
+        cls, record: Path, member: tuple[str, ...] | None = None, sdir: Path | None = None,
+        sync: bool = False, log: typing.Callable[[str, float], None] | None = None
     ) -> Path:
         '''
         Restore a snapshot to specified directory
 
         Args:
-            record (Path): record path
-            member (list[str], optional): filter files by relative paths
+            record (Path): SnapRecord path
+            member (tuple[str, ...], optional): filter files by relative paths
             sdir (Path, optional): source directory (default: sdir of record)
             sync (bool, optional): keep sdir layout exactly same as record (default: False)
-            log (Callable[[Path, float], None], optional): callback to log progress
+            log (Callable[[str, float], None], optional): callback to log progress
 
         Returns:
             Path: record path
@@ -1029,7 +1394,7 @@ class SnapEngine:
         for rel in snap.flat:
             if member and not rel.startswith(member):
                 continue
-            srcs.append(snap.hdir / snap.flat[rel][0])
+            srcs.append(snap.flat[rel][0])
             dsts[sdir / rel] = rel
         log and log(f'Found {len(dsts)} files to restore', 0)
         for path in walk_filter(sdir) if sync else []:
@@ -1043,7 +1408,7 @@ class SnapEngine:
         total = len(dsts) + len(dels)
         with poolmap(total) as pmap:
             def worker(src: Path, dst: Path) -> Path:
-                with suppress(shutil.SameFileError, PermissionError):
+                with suppress(OSError):
                     if src.suffix == '.zstd':
                         with zstd.open(src, 'rb') as fin, open(dst, 'wb') as fout:
                             shutil.copyfileobj(fin, fout)
@@ -1053,22 +1418,23 @@ class SnapEngine:
                 return dst
             for i, path in enumerate(pmap(worker, srcs, dsts), 1):
                 log and log(dsts[path], i / total)
-            for i, path in enumerate(pmap(lambda x: x.unlink() or x, dels), i + 1):
+            for i, path in enumerate(pmap(lambda x: x.unlink() or x, dels), len(dsts) + 1):
                 log and log(dels[path], i / total)
         return record
 
     @classmethod
     def export(
-        cls, record: Path, output: Path,
-        log: typing.Callable[[Path, float], None] | None = None
+        cls, record: Path, output: Path, view: bool = True,
+        log: typing.Callable[[str, float], None] | None = None
     ) -> Path:
         '''
         Export a snapshot to an zip file
 
         Args:
-            record (Path): record path
-            output (Path): output path
-            log (Callable[[Path, float], None], optional): callback to log progress
+            record (Path): SnapRecord path
+            output (Path): path to zipfile or directory
+            view (bool, optional): integrate screenshot jpg in zip file (default: True)
+            log (Callable[[str, float], None], optional): callback to log progress
 
         Returns:
             Path: absolute path to the exported zip file
@@ -1079,28 +1445,28 @@ class SnapEngine:
         output = output.with_suffix('.zip').touchp()
         with poolmap(snap.fcnt) as pmap, PZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
             def worker(rel: str) -> str:
-                path = snap.hdir / snap.flat[rel][0]
+                path = snap.flat[rel][0]
                 zinfo = zipfile.ZipInfo.from_file(path, rel)
                 zinfo.compress_type = zf.compression
-                zinfo._compresslevel = zf.compresslevel
+                if hasattr(zinfo, '_compresslevel'):
+                    setattr(zinfo, '_compresslevel', zf.compresslevel)
                 with (zstd.open if path.suffix == '.zstd' else open)(path, 'rb') as fin:
-                    zf.writefile(zinfo, fin)
+                    zf.writefile(zinfo, typing.cast(typing.BinaryIO, fin))
                 return rel
             for i, rel in enumerate(pmap(worker, snap.flat), 1):
                 log and log(rel, i / snap.fcnt)
-            view = record.with_suffix('.jpg')
-            if view.is_file():
-                zf.write(view, view.name)
+            if view and (path := record.with_suffix('.jpg')).is_file():
+                zf.write(path, path.name)
         return output
 
     @classmethod
-    def delete(cls, record: Path, log: typing.Callable[[Path, float], None] | None = None) -> Path:
+    def delete(cls, record: Path, log: typing.Callable[[str, float], None] | None = None) -> Path:
         '''
         Delete a snapshot and cleanup unused files
 
         Args:
-            record (Path): record path
-            log (Callable[[Path, float], None], optional): callback to log progress
+            record (Path): SnapRecord path
+            log (Callable[[str, float], None], optional): callback to log progress
 
         Returns:
             Path: record path
@@ -1110,76 +1476,95 @@ class SnapEngine:
         if hdir.parent != record.parent:
             snaps += cls.summary(hdir.parent)
         log and log(f'Found {len(snaps)} snapshots', 0)
-        used = {v[0] for s in snaps if s.path != record for v in s.flat.values()}
-        dels = {p: p.relative_to(hdir) for p in walk_filter(hdir) if p.name not in used}
+        used = {node[0] for snap in snaps if snap.path != record for _, node in snap}
+        dels: dict[str, str] = {}
+        with suppress(OSError), os.scandir(hdir) as it:
+            for e in it:
+                with suppress(ValueError):
+                    if not e.is_file() or int(e.name.split('.')[0], 16) in used:
+                        continue
+                dels[e.path] = e.name
         total = len(dels)
+        log and log(f'Found {total} blob files to delete', 0)
         with poolmap(total) as pmap:
-            for i, path in enumerate(pmap(lambda x: x.unlink() or x, dels), 1):
+            for i, path in enumerate(pmap(lambda x: os.unlink(x) or x, dels), 1):
                 log and log(dels[path], i / total)
         record.with_suffix('.jpg').unlink(missing_ok=True)
         record.unlink()
         return record
 
     @classmethod
-    def summary(cls, bdir: Path, detail: bool = False, first: str = '') -> list[SnapRecord]:
+    def summary(
+        cls, bdir: Path, first: str = '', check: bool = False, view: bool = False
+    ) -> list[SnapRecord]:
         '''
         List all snapshots with newest first
 
         Args:
             bdir (Path): SnapConfig.backup_directory
-            detail (bool, optional): include detail information (default: False)
             first (str, optional): only report the first one sorted by 'mtime', 'size' or 'name'
+            check (bool, optional): validate blob files (default: False)
+            view (bool, optional): include view information (default: False)
 
         Returns:
             list[SnapRecord]
         '''
         if not bdir.is_dir():
-            return {}
+            return []
         if not hasattr(cls, '_cache'):
             cls._cache = {}
-        cache = cls._cache.setdefault((str(bdir), bool(detail), str(first)), {'hash': 0})
-        paths = {
-            Path(e.path): [e.stat().st_mtime, e.stat().st_size, e.name]
-            for e in sorted(os.scandir(bdir), key=lambda e: e.name)
-            if e.is_file() and e.name.endswith(('.json', '.zstd'))
-        }
-        oldval, cache['hash'] = cache['hash'], hash(f'{bdir.stat().st_mtime}{paths.values()}')
+        paths: dict[Path, tuple[float, int, str]] = {}
+        with suppress(OSError), os.scandir(bdir) as it:
+            for e in it:
+                if e.is_file() and e.name.endswith(('.json', '.zstd')):
+                    paths[Path(e.path)] = (e.stat().st_mtime, e.stat().st_size, e.name)
+        cache = cls._cache.setdefault((str(bdir), bool(view), bool(check), str(first)), {'hash': 0})
+        oldval, cache['hash'] = cache['hash'], hash(f'{bdir.stat().st_mtime_ns}{paths.values()}')
         if oldval == cache['hash']:
             return cache['data']
         if first:
             col = {'mtime': 0, 'size': 1, 'name': 2}.get(first, 0)
-            paths = sorted(paths, key=lambda x: paths[x][col], reverse=True)
+            paths = dict(sorted(paths.items(), key=lambda x: x[1][col], reverse=True))
         snaps: list[SnapRecord] = []
         for path in paths:
+            if first and snaps:
+                break
             try:
-                assert not first or len(snaps) != 1
-                snaps.append(snap := SnapRecord.load(path))
-                assert detail
+                snaps.append(snap := SnapRecord.load(path, view))
+                assert check
             except Exception:
                 continue
-            stats = cls._cache.setdefault(snap.hdir, {'time': 0})
-            newval, oldval = snap.hdir.stat().st_mtime, stats['time']
-            if oldval != newval:
-                stats['size'] = {e.name: e.stat().st_size for e in os.scandir(snap.hdir)}
-                stats['time'] = newval
-            view = path.with_suffix('.jpg')
-            if view.is_file():
-                snap.view = Image.open(view).copy()
-            for rel, (hval, rsize, mtime) in snap.flat.items():
-                dst = snap.hdir / hval
-                if hval in stats['size']:
-                    snap.info[rel] = [dst, stats['size'][hval], rsize, mtime]
+            stats = cls._cache.setdefault(snap.hdir, {'time': 0, 'data': {}})
+            oldval, stats['time'] = stats['time'], snap.hdir.stat().st_mtime_ns
+            if oldval != stats['time']:                             # update stat cache
+                stats['data'].clear()
+                with suppress(OSError), os.scandir(snap.hdir) as it:
+                    stats['data'] = {e.name: e.stat().st_size for e in it}
+            hdir = str(snap.hdir) + '/'
+            for rel, node in snap:
+                if (hstr := f'{node[0]:016x}') in stats['data']:
+                    node[3] = stats['data'][hstr]
+                    continue
+                if (comp := hstr + '.zstd') in stats['data']:
+                    node[3] = stats['data'][comp]
                     continue
                 for prev in snaps[-2::-1]:
-                    if rel in prev.info and any(prev.info[rel][1:]):
-                        snap.info[rel] = prev.info[rel]
-                        break
+                    with suppress(KeyError):
+                        hval, *_, dsize = prev[rel]
+                        if hval == node[0]:
+                            break
                 else:
-                    snap.info[rel] = [dst, 0, 0, 0]
-                    with suppress(Exception):
-                        stat = dst.stat()
-                        assert stat.st_mtime == mtime
-                        snap.info[rel] = [dst, stat.st_size, rsize, mtime]
+                    try:
+                        dsize = os.stat(hdir + hstr).st_size
+                    except OSError:
+                        try:
+                            dsize = os.stat(hdir + comp).st_size
+                        except OSError:
+                            dsize = 0
+                if not dsize or (node[3] and node[3] != dsize):     # blob file miss
+                    node[3] = 0
+                else:                                               # blob file hit
+                    node[3] = dsize
         cache['data'] = sorted(snaps, key=lambda x: x.time, reverse=True)
         return cache['data']
 
@@ -1240,7 +1625,7 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
 
         curl -X POST http://localhost:<PORT>/apis \\
              -H 'Content-Type: application/json' \\
-             -d '{"summary": {"detail": true}}'
+             -d '{"summary": {"first": "size"}}'
         ```
 
         ```python
@@ -1248,7 +1633,7 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
         URL = 'http://localhost:<PORT>/apis'
         apis = requests.get(URL).json()
 
-        create_then_summary = {'create': {}, 'summary': {'detail': True}}
+        create_then_summary = {'create': None, 'summary': {'first': 'mtime'}}
         print(requests.post(URL, json=create_then_summary).json())
         ```
 
@@ -1256,7 +1641,7 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
         fetch('http://localhost:<PORT>/apis', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({delete: {record: 'C:/backups/111.json'}}),
+            body: JSON.stringify({delete: {record: 'C:/backups/111.json'}, summary: null}),
         }).then(res => res.json()).then(console.log);
         ```
 
@@ -1276,7 +1661,7 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'text/plain')
             self.end_headers()
-            self.wfile.write(inspect.getdoc(self.do_GET).encode())
+            self.wfile.write((inspect.getdoc(self.do_GET) or '').encode())
 
     def do_POST(self) -> None:
         try:
@@ -1286,8 +1671,8 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
             rst = {}
             for name, param in data.items():
                 assert name in self.route, f'unknown callback {name}'
-                assert isinstance(param, dict), f'unknown parameter {param}'
-                rst[name] = self.route[name]['func'](**param)
+                assert isinstance(param, (dict, type(None))), f'unknown parameter {param}'
+                rst[name] = self.route[name]['func'](**(param or {}))
             self.send_json(rst)
         except json.JSONDecodeError:
             self.send_json({'error': 'Invalid JSON'}, 400)
@@ -1297,22 +1682,28 @@ class SnapRouter(http.server.BaseHTTPRequestHandler):
             self.send_json({'error': f'Request failed: {e}'}, 500)
 
 
-class SnapBroker(object):
-    '''Manage config, engine, router and subtasks (watchdog, scheduler etc.)'''
+class SnapBroker:
+    '''Manage config, engine, router and services (watchdog, scheduler etc.)'''
+    @dataclasses.dataclass
+    class _Service:
+        data: typing.Any = None
+        task: threading.Thread | None = None
+        stop: threading.Event = dataclasses.field(default_factory=threading.Event)
+        step: threading.Event = dataclasses.field(default_factory=threading.Event)
 
     def __init__(self, cfg: str | Path | None = None, srv: bool = True, verbose: int = 0) -> None:
         self._start: int | bool = 0
         self._nosrv = not srv
         self._level = int(verbose or 0)
-        self._mutex = threading.Lock()
+        self._mutex = threading.Condition()
         self._watch = watchdog.observers.Observer()
-        self._snaps = [None, threading.Event(), threading.Event(), {}]
-        self._sched = [None, threading.Event(), threading.Event()]
-        self._psync = [None, threading.Event()]
-        self._httpd = [None, None]
+        self._snaps = self._Service({})
+        self._sched = self._Service()
+        self._psync = self._Service()
+        self._httpd = self._Service()
         self.engine = SnapEngine()
         self.config = SnapConfig()
-        self.update(self.config if cfg is None else cfg)
+        self.update(self.config.asdict() if cfg is None else cfg)
         for attr, func in inspect.getmembers(self.__class__, callable):
             if not attr.startswith(('_', 'on_')):
                 SnapRouter.register(func)
@@ -1329,8 +1720,17 @@ class SnapBroker(object):
         else:
             setattr(self.config, key, val)
 
+    def __setattr__(self, key: str, val: typing.Any) -> None:
+        if 'config' in self.__dict__ and (
+            key in self.config.__aliases__
+            or hasattr(self.config, key)
+        ):
+            logger.error(f'setattr {key} will not affect config. use setitem instead')
+        else:
+            super().__setattr__(key, val)
+
     @contextmanager
-    def _inject(self, k: dict) -> dict:
+    def _inject(self, k: dict) -> typing.Generator[dict, None, None]:
         newline = False
         if self._level > 1:
             k.setdefault('log', lambda p, c: logger.debug(f'{c:7.2%} {p}'))
@@ -1350,16 +1750,16 @@ class SnapBroker(object):
             raise
         finally:
             if newline:
-                print('')
+                print()
 
     @property
     def srvs(self) -> dict:
         '''State of background services'''
         return {
             'watch': self._watch.is_alive(),
-            'sched': self._sched[0] and self._sched[0].is_alive(),
-            'httpd': self._httpd[0] and self._httpd[0].is_alive(),
-            'psync': self._psync[0] and self._psync[0].is_alive(),
+            'sched': self._sched.task is not None and self._sched.task.is_alive(),
+            'httpd': self._httpd.task is not None and self._httpd.task.is_alive(),
+            'psync': self._psync.task is not None and self._psync.task.is_alive(),
             'hotkey': any(set(getattr(keyboard, '_hotkey', {})) & {
                 self.config.knew, self.config.ktog, self.config.kdel
             }),
@@ -1432,7 +1832,7 @@ class SnapBroker(object):
             data['result'] = f'Using sdir={self.config.sdir} and proc={self.config.proc}'
         return data
 
-    def update(self, cfg: dict | str | Path | None = None, **k) -> dict[str, typing.Any]:
+    def update(self, cfg: dict | str | Path | None = None) -> dict[str, typing.Any]:
         '''
         Update configuration from file or string
 
@@ -1466,6 +1866,8 @@ class SnapBroker(object):
         if isinstance(cfg, str):
             if '{' in cfg or ':' in cfg:
                 data = json_repair.loads(cfg) if json_repair else json.loads(cfg)
+                if not isinstance(data, dict):
+                    data = {}
             elif (path := abspath(cfg)).is_file():
                 target = SnapConfig.load(path)
                 data = target.asdict()
@@ -1477,36 +1879,35 @@ class SnapBroker(object):
         with self._mutex:
             if target.path != self.config.path:
                 self.start = 0
-                self._snaps[-1] = {}
+                self._snaps.data.clear()
                 self.config.path.name and self.config.dump(self.config.path)
                 self.config.path = target.path
             for key, val in data.items():
                 self[key] = val
         return self.config.asdict()
 
-    def create(self, type: str = 'manual', **k) -> Path:
+    def create(self, type: str | SnapRecord.Type = 'manual', **k) -> Path:
         '''
         Create a new snapshot with current SnapConfig
 
         Args:
-            type (str, optional): 'watch', 'sched', 'hotkey' or default 'manual'
+            type (str | SnapRecord.Type, optional): 'watch', 'sched', 'hotkey' or default 'manual'
 
         Returns:
             Path: record path to the created snapshot
         '''
         with self._mutex, self._inject(k):
-            return self.engine.create(self.config, str(type), pid=self.start, **k)
+            self._mutex.notify_all()
+            k.setdefault('pid', self.start)
+            return self.engine.create(self.config, str(type), **k)
 
-    def restore(
-        self, record: Path, member: list[str] = [], sdir: Path | None = None, **k
-    ) -> Path:
+    def restore(self, record: Path, *member: str, **k) -> Path:
         '''
         Restore a snapshot from backup directory
 
         Args:
             record (Path): record path
-            member (list[str], optional): filter files by relative paths
-            sdir (Path, optional): source directory (default: sdir of record)
+            member (tuple[str, ...], optional): filter files by relative paths
 
         Returns:
             Path: record path
@@ -1517,11 +1918,12 @@ class SnapBroker(object):
             >>> broker.restore(record.path)
             Path('/absolute/path/to/<record.path>')
         '''
-        k.setdefault('sync', True)
         with self._mutex, self._inject(k):
+            self._mutex.notify_all()
+            k.setdefault('sync', True)
             old = (self.config.watch, self.config.sched)
             self.config.watch = self.config.sched = False
-            rst = self.engine.restore(abspath(record), member, sdir, **k)
+            rst = self.engine.restore(abspath(record), tuple(map(str, member)), **k)
             self.config.watch, self.config.sched = old
         return rst
 
@@ -1547,6 +1949,7 @@ class SnapBroker(object):
             Path('D:/test.zip')
         '''
         with self._mutex, self._inject(k):
+            self._mutex.notify_all()
             return self.engine.export(abspath(record), abspath(output), **k)
 
     def delete(self, record: Path, **k) -> Path:
@@ -1564,41 +1967,39 @@ class SnapBroker(object):
             >>> broker.delete(random.choice(broker.summary()).path)
         '''
         with self._mutex, self._inject(k):
+            self._mutex.notify_all()
             return self.engine.delete(abspath(record), **k)
 
-    def delete_latest(self, **k) -> Path:
+    def delete_latest(self, **k) -> Path | None:
         '''Delete the latest snapshot in backup directory'''
-        for snap in self.summary(False)[:1]:
+        for snap in self.summary()[:1]:
             return self.delete(snap.path, **k)
 
-    def delete_oldest(self, **k) -> Path:
+    def delete_oldest(self, **k) -> Path | None:
         '''Delete the oldest snapshot in backup directory'''
-        for snap in self.summary(False)[-1:]:
+        for snap in self.summary()[-1:]:
             return self.delete(snap.path, **k)
 
     def delete_all(self, **k) -> list[Path]:
         '''Delete all snapshots in backup directory'''
-        return [self.delete(snap.path, **k) for snap in self.summary(False)]
+        return [self.delete(snap.path, **k) for snap in self.summary()]
 
-    def summary(self, detail: bool = True) -> list[SnapRecord]:
+    def summary(self, **k) -> list[SnapRecord]:
         '''
         Get summary of all snapshots with current SnapConfig
-
-        Args:
-            detail (bool, optional): include detail information (default: True)
 
         Returns:
             list[SnapRecord]
 
         Examples:
             >>> broker = SnapBroker()
-            >>> broker.summary(detail=False)
-            [SnapRecord(type=xxx, sdir=xxx, hdir=xxx, ..., info={}), ...]
-            >>> broker.summary(detail=True)[0].info
-            {<relpath>: [<fullpath>, <size>, <mtime>], ...}
+            >>> broker.summary()
+            [SnapRecord(type=xxx, sdir=xxx, hdir=xxx, ...), ...]
+            >>> broker.summary()[0].flat
+            {<relpath>: [<fullpath>, <mtime>, <rsize>, <dsize>], ...}
         '''
         with self._mutex:
-            return self.engine.summary(self.config.bdir, detail=bool(detail))
+            return self.engine.summary(self.config.bdir, **k)
 
     def toggle_mode(self, sync: bool = False, start: int | bool | None = None) -> int | bool:
         '''
@@ -1631,39 +2032,42 @@ class SnapBroker(object):
                 self.start = pidof(self.config.proc)    # sync with process
             elif isinstance(start, (int, bool)):
                 self.start = start
-            elif isinstance(self.start, int):
+            elif isinstance(self.start, bool):
+                self.start = not self.start             # start / stop
+            elif self.start or self.config.proc:
                 self.start = bool(self.start)           # manual mode
             else:
-                self.start = not self.start             # start / stop
+                self.start = True                       # 0 => False => True
         return self.start
 
     def _set_start(self, new: bool | int) -> None:
         old, self._start = self.start, new
         if not old and new and self.config.sched:
-            self._sched[2].set()
+            self._sched.step.set()
 
     start = property(lambda s: s._start, _set_start)
-    snaps = property(lambda s: s._snaps[3])
+    snaps = property(lambda s: s._snaps.data)
 
-    def on_snaps(self, callback: typing.Callable[[], None] | bool, intv: int = 3) -> None:
-        '''SnapBroker.summary(True) is slow for UI so run it in a thread and cache the result'''
+    def on_snaps(self, callback: typing.Callable[[], None] | bool, intv: int = 5) -> None:
+        '''SnapBroker.summary() is slow for UI so run it in a thread and cache the result'''
         if callback is True:
-            return self._snaps[2].set()
-        self._snaps[1].set()
-        self._snaps[2].set()
+            return self._snaps.step.set()
+        self._snaps.stop.set()
+        self._snaps.step.set()
         if not callable(callback):
-            return self._snaps[0] and self._snaps[0].join()
-        self._snaps[1].clear()
+            return self._snaps.task.join() if self._snaps.task else None
+        self._snaps.stop.clear()
 
         def loop() -> None:
-            while not self._snaps[1].is_set():
-                snaps, self._snaps[3] = self.snaps, {str(x.path): x for x in self.summary(True)}
-                if list(snaps) != list(self.snaps):
+            while not self._snaps.stop.is_set():
+                last = self._snaps.data
+                self._snaps.data = {str(x.path): x for x in self.summary(view=True)}
+                if list(last) != list(self.snaps):
                     callback()
-                self._snaps[2].wait(intv)
-                self._snaps[2].clear()
-        self._snaps[0] = threading.Thread(target=loop, name='summary', daemon=True)
-        self._snaps[0].start()
+                self._snaps.step.wait(intv)
+                self._snaps.step.clear()
+        self._snaps.task = threading.Thread(target=loop, name='summary', daemon=True)
+        self._snaps.task.start()
 
     def _set_watchdog_enabled(self, v: bool) -> None:
         self.config.watch = v
@@ -1672,13 +2076,17 @@ class SnapBroker(object):
             return
 
         class NestHandler(watchdog.events.FileSystemEventHandler):
-            def on_modified(s, e: watchdog.events.FileSystemEvent) -> None:
-                if e.is_directory or not self.start:
+            def on_modified(s, event: watchdog.events.FileSystemEvent) -> None:
+                if event.is_directory or not self.start:
                     return
-                logger.debug(f'Modified {Path(e.src_path)}')
+                if isinstance(event.src_path, bytes):
+                    event.src_path = event.src_path.decode('utf-8')
+                logger.debug(f'Modified {Path(event.src_path)}')
                 if hasattr(s, 'debounce'):
                     s.debounce.cancel()
-                s.debounce = threading.Timer(self.config.wintv, self.create, ('watch',))
+                s.debounce = threading.Timer(
+                    self.config.wintv, self.create, (SnapRecord.Type.WATCH,)
+                )
                 s.debounce.start()
         self._watch.schedule(NestHandler(), self.config.sdir, recursive=True)
         if not self._watch.is_alive():
@@ -1687,51 +2095,51 @@ class SnapBroker(object):
 
     def _set_schedule_enabled(self, v: bool) -> None:
         self.config.sched = v
-        self._sched[1].set()
-        self._sched[2].set()
+        self._sched.stop.set()
+        self._sched.step.set()
         if not self.config.sched or self._nosrv:
-            return self._sched[0] and self._sched[0].join()
-        self._sched[1].clear()
+            return self._sched.task.join() if self._sched.task else None
+        self._sched.stop.clear()
 
         def loop() -> None:
-            while not self._sched[1].is_set():
-                intv, tout = self.config.sintv, not self._sched[2].wait(self.config.sintv)
+            while not self._sched.stop.is_set():
+                intv, tout = self.config.sintv, not self._sched.step.wait(self.config.sintv)
                 if (tout or intv != self.config.sintv) and self.start:
-                    self.create('sched')
-                self._sched[2].clear()
-        self._sched[0] = threading.Thread(target=loop, name='scheduler', daemon=True)
-        self._sched[0].start()
+                    self.create(SnapRecord.Type.SCHED)
+                self._sched.step.clear()
+        self._sched.task = threading.Thread(target=loop, name='scheduler', daemon=True)
+        self._sched.task.start()
 
     def _set_schedule_seconds(self, v: int) -> None:
         self.config.sintv = v
-        self._sched[2].set()
+        self._sched.step.set()
 
     def _set_http_server_port(self, v: int) -> None:
         self.config.port = v
-        alive = self._httpd[0] and self._httpd[0].is_alive()
-        if alive and self._httpd[1].server_port != self.config.port:
-            self._httpd[1].shutdown()
-            self._httpd[1].server_close()
-            self._httpd[0].join(1)
+        alive = self._httpd.task is not None and self._httpd.task.is_alive()
+        if alive and self._httpd.data.server_port != self.config.port:
+            self._httpd.data.shutdown()
+            self._httpd.data.server_close()
+            self._httpd.task.join(1)
         if self.config.port and not alive and not self._nosrv:
-            self._httpd = SnapRouter.from_port(self.config.port)
-            self._httpd[0].start()
+            self._httpd.task, self._httpd.data = SnapRouter.from_port(self.config.port)
+            self._httpd.task.start()
 
     def _set_syncwith_process(self, v: str) -> None:
         self.config.proc = (v or '').lower().replace('.exe', '')
         if not self.config.proc or self._nosrv:
-            self._psync[1].set()
-            return self._psync[0] and self._psync[0].join()
-        if self._psync[0] and self._psync[0].is_alive():
+            self._psync.stop.set()
+            return self._psync.task.join() if self._psync.task else None
+        if self._psync.task and self._psync.task.is_alive():
             return
-        self._psync[1].clear()
+        self._psync.stop.clear()
 
         def loop(intv: int = 3) -> None:
-            while not self._psync[1].wait(intv):
+            while not self._psync.stop.wait(intv):
                 if not isinstance(self.start, bool):
                     self.start = pidof(self.config.proc)
-        self._psync[0] = threading.Thread(target=loop, name='syncwith-process', daemon=True)
-        self._psync[0].start()
+        self._psync.task = threading.Thread(target=loop, name='syncwith-process', daemon=True)
+        self._psync.task.start()
 
     def _set_source_directory(self, v: Path) -> None:
         sdir = abspath(v)
@@ -1752,7 +2160,8 @@ class SnapBroker(object):
     def _set_preview_filepath(self, v: str) -> None:
         self.config.pimg = v and Path(v) or ''
 
-    def _sound_factory(name: str) -> typing.Callable[[typing.Self, str], None]:
+    @staticmethod
+    def _sound_factory(name: str) -> typing.Callable[['SnapBroker', str], None]:
         def wrapper(self, v: str) -> None:
             old, new = getattr(self.config, name), str(v or '')
             if old != new:
@@ -1760,7 +2169,8 @@ class SnapBroker(object):
                 new and play_sound(new)
         return wrapper
 
-    def _hotkey_factory(name: str, callback: typing.Callable[[typing.Self], None]):
+    @staticmethod
+    def _hotkey_factory(name: str, callback: typing.Callable[['SnapBroker'], typing.Any]):
         def wrapper(self, v: str) -> None:
             old, new = getattr(self.config, name), str(v or '')
             with suppress(Exception):
@@ -1775,13 +2185,13 @@ class SnapBroker(object):
 
     _set_sound_of_success = _sound_factory('succ')
     _set_sound_of_failure = _sound_factory('fail')
-    _set_hotkey_of_create = _hotkey_factory('knew', lambda s: s.create('hotkey'))
+    _set_hotkey_of_create = _hotkey_factory('knew', lambda s: s.create(SnapRecord.Type.HOTKEY))
     _set_hotkey_of_toggle = _hotkey_factory('ktog', lambda s: s.toggle_mode(start=not s.start))
     _set_hotkey_of_delete = _hotkey_factory('kdel', lambda s: s.delete_latest())
 
     def on_hotkey(
         self, name: typing.Literal['knew', 'ktog', 'kdel'],
-        tout: int = 5, log: typing.Callable[str, None] | None = None
+        tout: int = 5, log: typing.Callable[[str], None] | None = None
     ) -> str:
         '''
         Listen for keyboard events and record a hotkey
@@ -1840,13 +2250,14 @@ class UIMixin:
             'files': 'Files', 'size': 'File Size', 'mtime': 'Last Modified',
             'create': 'Create', 'restore': 'Restore', 'export': 'Export', 'delete': 'Delete',
             'rename': 'Rename', 'on': 'On', 'off': 'Off', 'yes': 'Yes', 'no': 'No',
+            'show': 'Show GUI', 'refresh': 'Refresh', 'tray': 'System Tray', 'exit': 'Exit',
         },
         'zh': {
             'zh': '中文', 'lang': '语言', 'ready': '就绪', 'error': '错误',
             'sdir': '存档目录', 'bdir': '备份目录', 'select': '选择', 'browse': '打开',
             'cancel': '取消', 'drive': '磁盘', 'path': '路径', 'opts': '配置',
             'watch': '监控备份', 'wintv': '防抖 (秒)', 'port': 'HTTP 端口',
-            'sched': '定时备份', 'sintv': '间隔 (秒)', 'bcnt': '最多备份个数',
+            'sched': '定时备份', 'sintv': '间隔 (秒)', 'bcnt': '最多备份数',
             'knew': '新建备份', 'ktog': '启停任务', 'kdel': '删除最新',
             'succ': '成功提示', 'fail': '失败提示', 'proc': '跟随进程',
             'pimg': '缩略图', 'manual': '手动', 'hotkey': '快捷键',
@@ -1854,14 +2265,55 @@ class UIMixin:
             'files': '个文件', 'size': '文件大小', 'mtime': '修改时间',
             'create': '新建', 'restore': '恢复', 'export': '导出', 'delete': '删除',
             'rename': '重命名', 'on': '已启用', 'off': '已关闭', 'yes': '是', 'no': '否',
+            'show': '显示页面', 'refresh': '刷新', 'tray': '系统托盘', 'exit': '退出',
         }
     }
+
+    @dataclasses.dataclass
+    class _Preview:
+        size: tuple[int, int] = (0, 0)
+        path: Path | None = None
+        image: Image.Image | None = None
+        sized: RichPixels | ImageTk.PhotoImage | None = None
+
+        def load(self, e: Image.Image | Path | bool) -> bool:
+            '''return True if image loaded for preview, else False'''
+            if isinstance(e, Image.Image):                          # show screenshot
+                if hasattr(e, 'filename'):
+                    return self.load(abspath(e.filename))
+                if self.image != e:
+                    self.path, self.size, self.image = None, (0, 0), e
+            elif isinstance(e, Path):                               # show thumbnail
+                if self.path == e:
+                    return True
+                with suppress(OSError):
+                    if e.suffix == '.zstd':
+                        with zstd.open(e, 'rb') as f:
+                            self.image = Image.open(typing.cast(typing.IO, f)).copy()
+                    else:
+                        self.image = Image.open(e).copy()
+                    self.path, self.size = e, (0, 0)
+            elif not e or not self.image:                           # show nothing
+                self.size = (0, 0)
+                return False
+            return self.image is not None
+
+        def fit(self, W: int, H: int) -> tuple[int, int]:
+            '''return size of the thumbnail to keep ratio for preview'''
+            if not self.image:
+                return (W, H)
+            w, h = self.image.size
+            if W > w and H > h:
+                return w, h
+            scale = min(W / w, H / h)
+            return int(w * scale), int(h * scale)
 
     def __init__(self, brok: SnapBroker | None = None, langdir: Path = BASEDIR, **k) -> None:
         self.brok = brok or SnapBroker(CFGFILE, **k)
         for path in langdir.glob('lang-*.json'):
             if data := load(path):
                 self.langs[path.stem[5:]] = data
+        self.pctx = self._Preview()
 
     def __call__(self, k: str) -> str:
         return self.langs[self.brok.lang].get(k, self.langs['en'].get(k, k))
@@ -1876,14 +2328,15 @@ class TUIMixin:
             super().__init__()
 
         def compose(self) -> textual.app.ComposeResult:
-            with ttc.Grid(classes='border') as grid:
+            app = typing.cast(UIMixin, self.app)
+            with textual.containers.Grid(classes='border') as grid:
                 grid.border_title = self._title
                 grid.border_subtitle = self._subtitle
-                yield ttw.Static(self._msg, classes='col2')
-                yield ttw.Button(self.app('yes') + ' (y)', id='y', variant='success')
-                yield ttw.Button(self.app('no') + ' (n)', id='n')
+                yield textual.widgets.Static(self._msg, classes='col2')
+                yield textual.widgets.Button(app('yes') + ' (y)', id='y', variant='success')
+                yield textual.widgets.Button(app('no') + ' (n)', id='n')
 
-        def on_button_pressed(self, evt: ttw.Button.Pressed) -> None:
+        def on_button_pressed(self, evt: textual.widgets.Button.Pressed) -> None:
             self.dismiss(evt.button.id == 'y')
 
         def on_key(self, evt: typing.Any) -> None:
@@ -1894,17 +2347,20 @@ class TUIMixin:
 
     class AskDirectory(textual.screen.ModalScreen[Path | None]):
         CSS = '''AskDirectory DirectoryTree { height: auto; max-height: 50vh; margin: 1 0; }'''
-        base = textual.reactive.reactive(Path)
-        path = textual.reactive.reactive(Path)
+        base = textual.reactive.reactive(Path())
+        path = textual.reactive.reactive(Path())
 
-        class DirOnlyTree(ttw.DirectoryTree):
-            def filter_paths(self, paths: list[Path]) -> list[Path]:
+        class DirOnlyTree(textual.widgets.DirectoryTree):
+            def filter_paths(
+                self, paths: typing.Iterable[pathlib.Path]
+            ) -> typing.Iterable[pathlib.Path]:
                 return [p for p in paths if p.is_dir()]
 
-        def __init__(self, path: Path = Path(''), base: Path | None = None) -> None:
+        def __init__(self, path: Path | None = None, base: Path | None = None) -> None:
             super().__init__()
+            path = abspath(path or Path(''))
             self.set_reactive(self.__class__.base, abspath(base or path.parent))
-            self.set_reactive(self.__class__.path, abspath(path).relative_to(self.base))
+            self.set_reactive(self.__class__.path, path.relative_to(self.base))
 
         @property
         def parts(self) -> str:
@@ -1914,7 +2370,8 @@ class TUIMixin:
             )
 
         def compose(self) -> textual.app.ComposeResult:
-            with ttc.Grid(classes='border') as grid:
+            app = typing.cast(UIMixin, self.app)
+            with textual.containers.Grid(classes='border') as grid:
                 grid.border_title = self.__class__.__name__
                 if WINDOWS:
                     drive, drives = self.base.anchor[0], []
@@ -1922,23 +2379,23 @@ class TUIMixin:
                     for i in range(26):
                         if bitmask & (1 << i):
                             drives.append(chr(i + ord('A')))
-                    yield ttw.Label(self.app('drive') + ':')
-                    yield ttw.Select.from_values(drives, value=drive, allow_blank=False)
-                with ttc.Vertical(classes='col2'):
-                    yield ttw.Static(self.parts, id='base')
+                    yield textual.widgets.Label(app('drive') + ':')
+                    yield textual.widgets.Select.from_values(drives, value=drive, allow_blank=False)
+                with textual.containers.Vertical(classes='col2'):
+                    yield textual.widgets.Static(self.parts, id='base')
                     with self.DirOnlyTree(self.base, id='tree') as tree:
                         tree.show_root = False
-                    yield ttw.Input(str(self.path), id='path', classes='flat')
-                yield ttw.Button(self.app('select') + ' (y)', id='y', variant='success')
-                yield ttw.Button(self.app('cancel') + ' (n)', id='n')
+                    yield textual.widgets.Input(str(self.path), id='path', classes='flat')
+                yield textual.widgets.Button(app('select') + ' (y)', id='y', variant='success')
+                yield textual.widgets.Button(app('cancel') + ' (n)', id='n')
 
         def on_directory_tree_directory_selected(self, evt: typing.Any) -> None:
             self.path = evt.path.resolve()
 
-        def on_input_changed(self, evt: ttw.Input.Changed) -> None:
+        def on_input_changed(self, evt: textual.widgets.Input.Changed) -> None:
             self.path = abspath(self.base / evt.value)
 
-        def on_select_changed(self, evt: ttw.Select.Changed) -> None:
+        def on_select_changed(self, evt: textual.widgets.Select.Changed) -> None:
             if evt.value != self.base.anchor[0]:
                 self.path = Path(f'{evt.value}:/')
 
@@ -1956,28 +2413,28 @@ class TUIMixin:
             self.path = self.base / self.path.name
 
         def watch_base(self, path: Path) -> None:
-            tree = self.query_one('#tree')
+            tree = self.query_one('#tree', self.DirOnlyTree)
             if tree.path != self.base:
                 tree.path = self.base
-            self.query_one('#base').update(self.parts)
+            self.query_one('#base', textual.widgets.Static).update(self.parts)
 
         def watch_path(self, path: Path) -> None:
             if path.is_absolute() and not path.is_relative_to(self.base):
                 self.base = path.parent
             self.set_reactive(self.__class__.path, path.relative_to(self.base))
-            self.query_one('#path').value = str(self.path)
+            self.query_one('#path', textual.widgets.Input).value = str(self.path)
 
     class AskFilename(AskDirectory):
         CSS = '''AskFilename DirectoryTree { height: auto; max-height: 50vh; margin: 1 0; }'''
-        DirOnlyTree = ttw.DirectoryTree
+        DirOnlyTree = textual.widgets.DirectoryTree
 
         def on_directory_tree_directory_selected(self, evt: typing.Any) -> None:
             self.action_rebase(evt.path)
 
-        def on_directory_tree_file_selected(self, evt: ttw.DirectoryTree.FileSelected) -> None:
-            self.path = evt.path
+        def on_directory_tree_file_selected(self, evt: DirOnlyTree.FileSelected) -> None:
+            self.path = Path(evt.path)
 
-    class Tree(ttw.Tree):
+    class Tree(textual.widgets.Tree):
         ICON_NODE_EXPANDED = '📂 '
         ICON_NODE = '📁 '
         ICON_FILE = '📄 '
@@ -2003,13 +2460,13 @@ class TUIMixin:
         def get_length(self, label) -> int:
             return len(label) + len(self.WIDE_CHAR.findall(str(label)))
 
-        def render_label(self, node, base, style):
+        def render_label(self, node, base_style, style):
             label = node.label.copy()
             label.stylize(style)
             label = label.assemble((
                 self.ICON_NODE_EXPANDED if node.is_expanded else self.ICON_NODE,
-                base + ttw._tree.TOGGLE_STYLE
-            ) if node.allow_expand else (self.ICON_FILE, base), label)
+                base_style + textual.widgets._tree.TOGGLE_STYLE
+            ) if node.allow_expand else (self.ICON_FILE, base_style), label)
             with suppress(AttributeError, TypeError, AssertionError):
                 sstr, tstr = node.data[1:]
                 width = self.size.width
@@ -2143,72 +2600,67 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
 
     def __init__(self, css: list[Path] | None = None, *a, **k) -> None:
         if css:
-            super().__init__(css_path=css, watch_css=True)
+            super().__init__(css_path=[str(c) for c in css], watch_css=True)
         else:
             super().__init__()
         UIMixin.__init__(self, *a, **k)
-        self.select: tuple[str, str] = ['', '']
+        self.sctx: list[str] = ['', '']
+        self.dirs: dict[str, typing.Any] = {}
 
-    def __getitem__(self, key: typing.Any) -> textual.widget.Widget: return self.query_one(key)
+    def __getitem__(self, key: str) -> textual.widget.Widget: return self.query_one(key)
 
     def compose(self) -> textual.app.ComposeResult:
-        yield ttw.Header(show_clock=True)
-        with ttc.Vertical(id='path', classes='border col2') as frame:
+        yield textual.widgets.Header(show_clock=True)
+        with textual.containers.Vertical(id='path', classes='border col2') as frame:
             frame.border_title = self('path')
-            for i, key in enumerate(['sdir', 'bdir']):
-                yield ttc.Grid(
-                    ttw.Label(self(key)),
-                    ttw.Input(str(self.brok[key]), id=key),
-                    ttw.Button(self('select'), id=f'select-{key}', variant='warning'),
-                    ttw.Button(self('browse'), id=f'browse-{key}'),
+            for key in ('sdir', 'bdir'):
+                yield textual.containers.Grid(
+                    textual.widgets.Label(self(key)),
+                    textual.widgets.Input(str(self.brok[key]), id=key),
+                    textual.widgets.Button(self('select'), id=f'select-{key}', variant='warning'),
+                    textual.widgets.Button(self('browse'), id=f'browse-{key}'),
                 )
-        with ttc.Grid(id='opts', classes='border') as frame:
+        with textual.containers.Grid(id='opts', classes='border') as frame:
             frame.border_title = self('opts')
-            yield ttw.Label(self('lang'))
-            yield ttw.Select.from_values(
+            yield textual.widgets.Label(self('lang'))
+            yield textual.widgets.Select.from_values(
                 self.langs, id='lang', value=self.brok.lang, allow_blank=False
             )
-            for key in ['watch', 'wintv', 'sched', 'sintv', 'bcnt', 'port', 'proc']:
+            for key in ('watch', 'wintv', 'sched', 'sintv', 'bcnt', 'port', 'proc'):
                 val = self.brok[key]
-                yield ttw.Label(self(key), id=f'l{key}')
+                yield textual.widgets.Label(self(key), id=f'l{key}')
                 if isinstance(val, bool):
-                    yield ttw.RadioButton(self('on' if val else 'off'), id=key, value=val)
+                    yield textual.widgets.RadioButton(self(('off', 'on')[val]), id=key, value=val)
                 elif isinstance(val, int):
-                    yield ttw.Input(id=key, value=str(val), type='integer')
+                    yield textual.widgets.Input(id=key, value=str(val), type='integer')
                 else:
-                    yield ttw.Input(id=key, value=str(val))
-        with ttc.Vertical(id='list', classes='border row2'):
-            with ttw.Static(id='pimg') as pimg:
-                pimg.data = {'path': None, 'image': None, 'pixels': None}
-            with self.Tree('', data=('', '', ''), id='tree') as tree:
-                tree.dirs: dict[str, type(tree.root)] = {}
-            yield ttc.Horizontal(
-                ttw.Button(self('restore'), id='restore'),
-                ttw.Button(self('export'), id='export'),
-                ttw.Button(self('delete'), id='delete'),
-                classes='btns'
-            )
-        with ttc.Vertical(id='snap', classes='border'):
-            with ttw.DataTable(id='table', cursor_type='row') as table:
-                table.name_col = table.add_column('', key='name')
+                    yield textual.widgets.Input(id=key, value=str(val))
+        with textual.containers.Vertical(id='list', classes='border row2'):
+            yield textual.widgets.Static(id='pimg')
+            yield self.Tree('', data=('', '', ''), id='tree')
+            with textual.containers.Horizontal(classes='btns'):
+                for key in ('restore', 'export', 'delete'):
+                    yield textual.widgets.Button(self(key), id=key)
+        with textual.containers.Vertical(id='snap', classes='border'):
+            with textual.widgets.DataTable(id='table', cursor_type='row') as table:
+                self.ncol = table.add_column('', key='name')
                 table.add_column(self('type'), key='type', width=8)
                 table.add_column(self('size'), key='size', width=9)
-            yield ttc.Horizontal(
-                ttw.Button(self('create'), id='create'),
-                ttw.Button(self('manual'), id='toggle'),
-                classes='btns'
-            )
-        with ttc.Grid(id='logs', classes='col2'):
-            with ttc.Grid():
-                yield ttw.Static('-', id='minus')
-                yield ttw.Static('+', id='plus')
-            yield ttw.ProgressBar(id='pbar', total=1, show_eta=False, classes='hide')
-            yield ttw.RichLog(id='slog', highlight=True, max_lines=99, wrap=True)
-        yield ttw.Footer()
+            with textual.containers.Horizontal(classes='btns'):
+                yield textual.widgets.Button(self('create'), id='create')
+                yield textual.widgets.Button(self('manual'), id='toggle')
+        with textual.containers.Grid(id='logs', classes='col2'):
+            with textual.containers.Grid():
+                yield textual.widgets.Static('-', id='minus')
+                yield textual.widgets.Static('+', id='plus')
+            yield textual.widgets.ProgressBar(id='pbar', total=1, show_eta=False, classes='hide')
+            yield textual.widgets.RichLog(id='slog', highlight=True, max_lines=99, wrap=True)
+        yield textual.widgets.Footer()
 
     def slog(self, *a, **k) -> None:
         '''display message on RichLog'''
-        self['#slog'].write(' '.join([strftime(fmt='[%X]'), *map(str, a)]), **k)
+        self.query_one('#slog', textual.widgets.RichLog) \
+            .write(' '.join([strftime(fmt='[%X]'), *map(str, a)]), **k)
 
     def set_state(self, w: str | textual.widget.Widget, enable: typing.Any) -> bool:
         '''enable or disable a widget'''
@@ -2219,10 +2671,10 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
 
     def sync_snaplist(self, force: bool = False) -> None:
         '''update snapshots in datatable'''
-        table = self['#snap #table']
+        table = self.query_one('#snap #table', textual.widgets.DataTable)
         if force:
             table.clear()
-        old, new = [rkey.value for rkey in table.rows], list(self.brok.snaps)
+        old, new = [rkey.value for rkey in table.rows if rkey.value], list(self.brok.snaps)
         for pstr in (p for p in old if p not in new):
             table.remove_row(pstr)
         for pstr in (p for p in new if p not in old):
@@ -2230,11 +2682,11 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
             size = size_format(snap.size)
             stype = self(snap.type)
             table.add_row(snap.name or snap.path.name, stype, size, key=pstr)
-        header = table.columns[table.name_col]
+        header = table.columns[self.ncol]
         if self.brok.snaps:
-            header.label = f'{len(self.brok.snaps)}/{self.brok.bcnt} {self("snaps")}'
+            header.label = RichText(f'{len(self.brok.snaps)}/{self.brok.bcnt} {self("snaps")}')
         else:
-            header.label = ''
+            header.label = RichText('')
 
     def sync_process(self, auto: bool | None = None) -> None:
         '''update process name and button style after optional toggle'''
@@ -2244,8 +2696,8 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
             t, b, p = self('stop' if self.brok.start else 'start'), 'primary', 'warning'
         else:
             t, b, p = self('manual'), 'success' if self.brok.start else 'warning', 'foreground'
-        self['#toggle'].label = t
-        self['#toggle'].variant = b
+        self.query_one('#toggle', textual.widgets.Button).label = t
+        self.query_one('#toggle', textual.widgets.Button).variant = b
         self['#proc'].styles.color = self['#lproc'].styles.color = getattr(self.current_theme, p)
 
     def sync_buttons(self) -> None:
@@ -2253,17 +2705,20 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         self.set_state('#browse-sdir', self.brok.sdir.is_dir())
         self.set_state('#browse-bdir', self.brok.bdir.is_dir())
         for widget in self['#list .btns'].children:
-            self.set_state(widget, self.select[0])
-        self['#restore'].variant = 'warning' if self.brok.start > 1 else 'default'
+            self.set_state(widget, self.sctx[0])
+        btn = self.query_one('#restore', textual.widgets.Button)
+        btn.variant = 'warning' if self.brok.start > 1 else 'default'
 
     def action_slog_height(self, val: int) -> None:
+        slog = self.query_one('#slog', textual.widgets.RichLog)
+        height = slog.styles.height.value if slog.styles.height else 1
         if val > 0:
-            h = max(min(self['#slog'].styles.height.value + 1, len(self['#slog'].lines)), 1)
+            h = max(1, min(height + 1, len(slog.lines)))
             self['#logs Grid'].styles.height = self['#slog'].styles.height = h
             self['#logs Grid'].classes = 'expand'
             self['#logs'].refresh(layout=True)
         elif val < 0:
-            h = max(self['#slog'].styles.height.value - 1, 1)
+            h = max(1, height - 1)
             self['#logs Grid'].styles.height = self['#slog'].styles.height = h
             self['#logs Grid'].classes = 'expand' if h > 1 else ''
 
@@ -2294,22 +2749,18 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
     def on_unmount(self) -> None:
         self.brok.config.path.name and self.brok.config.dump(self.brok.config.path)
 
-    def on_key(self, evt: tte.Key) -> None:
+    def on_key(self, evt: textual.events.Key) -> None:
         wid = getattr(self.focused, 'id', None)
         if wid == 'table':
             if evt.key == 'escape':
-                fake = ttw.DataTable.RowSelected(None, 0, None)
-                self.on_data_table_row_selected(fake)
-            elif evt.key == 'delete':
-                self.select[0] and self.on_delete()
-            elif evt.key == 'ctrl+j':
-                self.select[0] and self.on_restore()
+                typing.cast(textual.widgets.DataTable, self.focused).cursor_coordinate \
+                    = textual.coordinate.Coordinate(0, 0)
             elif evt.key == 'f5':
                 self.brok.on_snaps(True)
         elif wid == 'tree' and evt.key == 'escape':
-            self.select[1] = ''
-            self.focused.unselect()
+            self.sctx[1] = ''
             self.on_preview()
+            typing.cast(textual.widgets.Tree, self.focused).unselect()
         elif wid == 'proc' and evt.key == 'enter':
             self.sync_process(True)
         elif wid == 'slog' and evt.character in ['+', '=', '-', '_']:
@@ -2317,15 +2768,14 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         elif wid and evt.key == 'escape':
             self.action_hide_help_panel()
 
-    @textual.on(tte.Click, '#path, #opts, #pimg, #plus, #minus, #lproc')
-    def on_click(self, evt: tte.Click) -> None:
-        if self.screen != self.default_screen:
+    @textual.on(textual.events.Click, '#path, #opts, #pimg, #plus, #minus, #lproc')
+    def on_click(self, evt: textual.events.Click) -> None:
+        if self.screen != self.default_screen or evt.widget is None:
             return
         if evt.widget.id in ['path', 'opts'] and not evt.y:
             self.action_collapse(evt.widget)
         elif evt.widget.id == 'pimg':
-            if evt.chain > 1 and evt.widget.data['image']:
-                evt.widget.data['image'].show()
+            evt.chain > 1 and self.pctx.image and self.pctx.image.show()
         elif evt.widget.id == 'minus':
             self.action_slog_height(-1)
         elif evt.widget.id == 'plus':
@@ -2333,17 +2783,18 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         elif evt.widget.id == 'lproc':
             self.sync_process(True)
 
-    @textual.on(ttw.Input.Changed)
-    @textual.on(ttw.Select.Changed)
-    @textual.on(ttw.Switch.Changed)
-    @textual.on(ttw.RadioButton.Changed)
+    @textual.on(textual.widgets.Input.Changed)
+    @textual.on(textual.widgets.Select.Changed)
+    @textual.on(textual.widgets.Switch.Changed)
+    @textual.on(textual.widgets.RadioButton.Changed)
     def on_config(self, evt: textual.message.Message) -> None:
         '''sync between UI and config data'''
         if self.screen != self.default_screen:
             return
-        key = evt.control.id
+        widget = typing.cast(textual.widgets.RadioButton, evt.control)
+        key = widget.id
         try:
-            old, new = self.brok[key], evt.value
+            old, new = self.brok[key], getattr(evt, 'value', self.brok[key])
             if str(old) == str(new):
                 return
             self.brok[key] = new
@@ -2355,62 +2806,55 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
             elif key == 'proc':
                 self.sync_process(True)
             elif key == 'watch':
-                evt.control.label = 'ON' if val else 'OFF'
+                widget.label = 'ON' if val else 'OFF'
                 self.set_state('#wintv', val)
             elif key == 'sched':
-                evt.control.label = 'ON' if val else 'OFF'
+                widget.label = 'ON' if val else 'OFF'
                 self.set_state('#sintv', val)
             self.slog(f'{self(key)} = {val}')
         except Exception as e:
             self.slog(e)
         finally:
-            val = self.brok[key]
-            if not isinstance(val, bool):
-                val = str(val)
-            evt.control.value = val
+            if isinstance(val := self.brok[key], bool):
+                widget.value = val
+            else:
+                typing.cast(textual.widgets.Input, widget).value = str(val)
 
-    # @textual.on(tte.Resize)
-    def on_preview(self, e: tte.Resize | Image.Image | Path | bool = False) -> None:
+    @textual.on(textual.events.Resize)
+    def on_preview(self, e: textual.events.Resize | Image.Image | Path | bool = False) -> None:
         '''preview image of snapshot specified by SnapConfig.preview_filepath'''
         if not RichPixels:
             return
-        pimg = self['#pimg']
-        data = pimg.data
-        if isinstance(e, Image.Image):                      # show screenshot
-            if hasattr(e, 'filename'):
-                return self.on_preview(Path(e.filename))
-            if data['image'] == e and data['pixels']:
-                return pimg.update(data['pixels'])
-            data.update({'path': None, 'image': e})
-        elif isinstance(e, Path):                           # show thumbnail
-            if data['path'] == e and data['pixels']:
-                return pimg.update(data['pixels'])
-            if e.suffix == '.zstd':
-                with zstd.open(e, 'rb') as fin:
-                    data.update({'path': e, 'image': Image.open(fin).copy()})
-            else:
-                data.update({'path': e, 'image': Image.open(e).copy()})
-        elif not e or not data['image']:                    # hide preview
-            data['path'] = data['image'] = data['pixels'] = None
+        pimg = self.query_one('#pimg', textual.widgets.Static)
+        if isinstance(e, textual.events.Resize):
+            if not pimg.content:
+                return
+        elif not self.pctx.load(e):
             return pimg.update('')
-        opts = self['#opts'].size.height * 2
-        size = (max(1, self['#tree'].size.width), max(1, min(opts, self['#list'].size.height)))
-        if size != data['image'].size:                      # resize widget
-            tmp = data['image'].copy()
-            tmp.thumbnail(size, Image.Resampling.LANCZOS)
-            data['pixels'] = RichPixels.from_image(tmp)
-        elif not data['pixels']:
-            data['pixels'] = RichPixels.from_image(data['image'])
-        pimg.update(RichAlign.center(data['pixels']))
+        if typing.TYPE_CHECKING and not self.pctx.image:
+            return
+        size = self.pctx.fit(
+            max(1, self['#tree'].size.width),
+            max(1, min(self['#opts'].size.height * 2, self['#list'].size.height))
+        )
+        if size == self.pctx.size and self.pctx.sized:
+            return
+        if size == self.pctx.image.size:
+            pixel = RichPixels.from_image(self.pctx.image)
+        else:
+            pixel = RichPixels.from_image(self.pctx.image.resize(size, Image.Resampling.LANCZOS))
+        self.pctx.size, self.pctx.sized = size, pixel
+        pimg.update(RichAlign.center(pixel))
 
     @textual.work(thread=True)
     def on_service(self, wid: str, task: typing.Callable[..., Path], *a, **k) -> None:
         '''run the service in a separate thread'''
+        pbar = self.query_one('#pbar', textual.widgets.ProgressBar)
         self.set_state('#' + wid, False)
         ts = time.perf_counter()
         self['#slog'].add_class('hide')
         self['#pbar'].remove_class('hide')
-        path = task(*a, **k, log=lambda p, c: self['#pbar'].update(progress=c))
+        path = task(*a, **k, log=lambda p, c: pbar.update(progress=c))
         self['#pbar'].add_class('hide')
         self['#slog'].remove_class('hide')
         dt = time.perf_counter() - ts
@@ -2420,7 +2864,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         self.sync_buttons()
 
     @textual.work
-    async def on_button_pressed(self, evt: ttw.Button.Pressed) -> None:
+    async def on_button_pressed(self, evt: textual.widgets.Button.Pressed) -> None:
         if evt.button.id == 'toggle':
             self.sync_process(False)
         elif evt.button.id.startswith('browse-'):
@@ -2428,81 +2872,81 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         elif evt.button.id.startswith('select-'):
             key = evt.button.id[7:]
             if path := await self.push_screen_wait(self.AskDirectory(self.brok[key])):
-                self[f'#{key}'].value = str(path)
+                self.query_one(f'#{key}', textual.widgets.Input).value = str(path)
         elif evt.button.id == 'create':
             self.on_service(evt.button.id, self.brok.create)
         elif evt.button.id == 'restore':
-            member = [self.select[1]] if self.select[1] else []
-            message = '\n- '.join(self.select[:1] + member)
+            member = [self.sctx[1]] if self.sctx[1] else []
+            message = '\n- '.join(self.sctx[:1] + member)
             if await self.push_screen_wait(self.AskYesNo(self('restore') + '?', message)):
-                self.on_service(evt.button.id, self.brok.restore, Path(self.select[0]), member)
+                self.on_service(evt.button.id, self.brok.restore, Path(self.sctx[0]), *member)
         elif evt.button.id == 'export':
-            record = Path(self.select[0])
+            record = Path(self.sctx[0])
             output = Path('~/Downloads') / record.with_suffix('.zip').name
             if path := await self.push_screen_wait(self.AskFilename(output)):
                 self.on_service(evt.button.id, self.brok.export, record, path)
         elif evt.button.id == 'delete':
-            if await self.push_screen_wait(self.AskYesNo(self('delete') + '?', self.select[0])):
-                self.on_service(evt.button.id, self.brok.delete, Path(self.select[0]))
+            if await self.push_screen_wait(self.AskYesNo(self('delete') + '?', self.sctx[0])):
+                self.on_service(evt.button.id, self.brok.delete, Path(self.sctx[0]))
 
-    @textual.on(ttw.DataTable.RowSelected)
-    @textual.on(ttw.DataTable.RowHighlighted)
+    @textual.on(textual.widgets.DataTable.RowSelected)
+    @textual.on(textual.widgets.DataTable.RowHighlighted)
     def on_select(self, evt: textual.message.Message) -> None:
         if self.screen != self.default_screen:
             return
-        path = getattr(evt.row_key, 'value', '')
-        if self.select[0] == path:
+        path = getattr(typing.cast(textual.widgets.DataTable.RowSelected, evt).row_key, 'value', '')
+        if self.sctx[0] == path:
             return
-        self.select[0] = path
-        tree = self['#list #tree']
-        snap = self.brok.snaps.get(self.select[0])
-        item = self.select[1]
+        self.sctx[0] = path
+        tree = self.query_one('#list #tree', self.Tree)
+        snap = self.brok.snaps.get(self.sctx[0])
+        item = self.sctx[1]
         tree.clear()
         tree.root.collapse()
         self.sync_buttons()
         self.on_preview()
         if not snap:
-            tree.root.label = self.select[1] = ''
+            tree.root.label = self.sctx[1] = ''
             return
-        tree.dirs.clear()
+        self.dirs.clear()
         parents = {str(p) for p in Path(item).parents[:-1]} if item else set()
-        for rel, (nfile, tsize, mtime) in snap.dirs.items():
+        for rel, (_, mtime, rsize, _) in snap.dirs.items():
             head, tail = os.path.split(rel)
-            tree.dirs[rel] = tree.dirs.get(head, tree.root).add(tail, data=(
-                rel, size_format(tsize), mtime and strftime(mtime) or ''
+            self.dirs[rel] = self.dirs.get(head, tree.root).add(tail, data=(
+                rel, size_format(rsize), mtime and strftime(mtime) or ''
             ), expand=rel in parents)
         self.on_tree_node_expanded(parents)
         tree.root.label = f'{snap.fcnt} {self("files")}'
-        self.select[1] = item if item in snap.flat else ''
+        self.sctx[1] = item if item in snap.flat else ''
 
-    def on_tree_node_expanded(self, evt: ttw.Tree.NodeExpanded | set[str]) -> None:
-        snap = self.brok.snaps[self.select[0]]
-        tree = self['#list #tree']
-        parents = evt if isinstance(evt, set) else {evt.node.data[0]}
+    def on_tree_node_expanded(self, evt: textual.widgets.Tree.NodeExpanded | set[str]) -> None:
+        snap = self.brok.snaps[self.sctx[0]]
+        tree = self.query_one('#list #tree', self.Tree)
+        parents = evt if isinstance(evt, set) else {typing.cast(tuple, evt.node.data)[0]}
         for rel in snap.flat:
             head, tail = os.path.split(rel)
             if head not in parents:
                 continue
-            path, dsize, rsize, mtime = snap.info[rel]
-            dsize, mtime = size_format(dsize), mtime and strftime(mtime) or ''
-            node = tree.dirs.get(head, tree.root).add_leaf(tail, data=(rel, dsize, mtime))
-            if rel == self.select[1]:
+            path, mtime, rsize, dsize = snap.flat[rel]
+            rsize, mtime = size_format(rsize), mtime and strftime(mtime) or ''
+            node = self.dirs.get(head, tree.root).add_leaf(tail, data=(rel, rsize, mtime))
+            if rel == self.sctx[1]:
                 self.call_after_refresh(tree.move_cursor, node)
             with suppress(Exception):
                 assert rel == self.brok.pimg and path.is_file()
                 self.on_preview(path)
 
-    def on_tree_node_selected(self, evt: ttw.Tree.NodeSelected) -> None:
-        self.select[1] = rel = evt.node.data[0]
+    def on_tree_node_selected(self, evt: textual.widgets.Tree.NodeSelected) -> None:
+        self.sctx[1] = rel = typing.cast(tuple, evt.node.data)[0]
         if not self.brok.pimg:
             return
-        snap = self.brok.snaps[self.select[0]]
-        if rel not in snap.info:  # dirs
+        snap = self.brok.snaps[self.sctx[0]]
+        if rel not in snap.flat:  # dirs
             pimg = str(Path(rel) / self.brok.pimg)
-            if pimg not in snap.info:
+            if pimg not in snap.flat:
                 return
             rel = pimg
-        path = snap.info[rel][0]
+        path = snap.flat[rel][0]
         if rel.endswith(self.brok.pimg) and path.is_file():
             self.on_preview(path)
 
@@ -2510,33 +2954,121 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
 class SnapGUI(ttk.Window, UIMixin):
     '''Graphical UI by tkinter and ttkbootstrap'''
     def __init__(self, *a, **k) -> None:
-        success = awareness()   # before root rendered
-        super().__init__(title=' '.join(APPINFO), themename='yeti', iconphoto=ICOFILE, hdpi=False)
-        if success:
-            self.set_wndproc()  # after window created
+        icodata = self.init_icon()
+        success = awareness()           # before root rendered
+        super().__init__(
+            ' '.join(APPINFO), 'yeti', iconphoto=icodata[0],
+            high_dpi=not success, on_close=self.on_destroy
+        )
+        success and self.set_wndproc()  # after window created
+        visible = bool(k.pop('visible', True))
         UIMixin.__init__(self, *a, **k)
 
-        self.vars = {}
+        self.tray = Icon(APPINFO[0], icodata[1], ' '.join(APPINFO[:2]), self.init_menu())
+        self.vars: dict[str, ttk.Variable] = {}
+        self.sctx: dict[str, tuple] = {}
         self.emoji = {}
+        self.visible = not visible
         for key in self.brok.__aliases__:
             val = self.brok[key]
             self.vars[key] = {
                 bool: ttk.BooleanVar, int: ttk.IntVar
             }.get(type(val), ttk.StringVar)(self, name=key, value=val)
-            self.vars[key].trace('w', self.on_config)
+            self.vars[key].trace_add('write', self.on_config)
 
-        self.protocol('WM_DELETE_WINDOW', self.on_destroy)
         self.init_widgets()
         self.on_render()
+        self.on_visible(visible)
 
-    def __getitem__(self, k: str) -> tk.Widget: return self.nametowidget(k)
+    def _set_app_user_model_id(self) -> None:
+        '''overwrite ttkbootstrap.window.App._set_app_user_model_id'''
+        if not WINDOWS:
+            return
+        with suppress(Exception):
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APPINFO[0])
+
+    def __getitem__(self, key: str) -> typing.Any: return self.nametowidget(key)
+
+    def init_icon(self, path: str | Path = ICOFILE) -> tuple[str, Image.Image]:
+        try:
+            ico = Image.open(path := abspath(path)).copy()
+        except Exception:
+            ico = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
+            ImageDraw.Draw(ico).rounded_rectangle((0, 0, 63, 63), radius=16, fill='#E99002FF')
+            with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f:
+                path = Path(f.name)
+                ico.save(f)
+                atexit.register(lambda: path.unlink(missing_ok=True))
+        return str(path), ico
+
+    def init_menu(self) -> list[MenuItem]:
+        def edit(key): return lambda *_: self.safe(self.on_visible, key)
+        def gval(key): return lambda *_: self.brok[key]
+        def eval(key, val): return lambda *_: self.brok[key] == val
+        def sval(key, val): return lambda *_: self.safe(self.vars[key].set, val)
+        def arun(key, val): return lambda *_: self.safe(getattr(self, 'on_' + key), val)
+        for cap in ('menu', 'menu radio', 'notification', 'default action'):
+            if getattr(Icon, f'HAS_{cap.replace(" ", "_").upper()}', None) is False:
+                logger.warning(f'Icon {cap} not supported')
+        return [
+            MenuItem(
+                lambda _: self('show'), lambda: self.safe(self.on_visible, True),
+                default=True, enabled=lambda _: not self.visible
+            ),
+            MenuItem(lambda _: self('opts'), Menu(
+                MenuItem(lambda _: self('lang'), Menu(lambda: [
+                    MenuItem(lang, sval('lang', lang), checked=eval('lang', lang), radio=True)
+                    for lang in self.langs
+                ])),
+                MenuItem(
+                    lambda _: self('watch'), checked=gval('watch'),
+                    action=lambda _, item: self.safe(self.vars['watch'].set, not item.checked)
+                ),
+                MenuItem(lambda _: f'{self("wintv")}: {self.brok.wintv}s', Menu(*[
+                    MenuItem(f'{val}s', sval('wintv', val), checked=eval('wintv', val), radio=True)
+                    for val in (10, 20, 30, 40, 50)
+                ]), enabled=gval('watch')),
+                MenuItem(
+                    lambda _: self('sched'), checked=gval('sched'),
+                    action=lambda _, item: self.safe(self.vars['sched'].set, not item.checked)
+                ),
+                MenuItem(lambda _: f'{self("sintv")}: {self.brok.sintv // 60}m', Menu(*[
+                    MenuItem(f'{val}s', sval('sintv', val), checked=eval('sintv', val), radio=True)
+                    for val in (300, 600, 900, 1200, 1500)
+                ]), enabled=gval('sched')),
+                MenuItem(lambda _: f'{self("bcnt")}: {self.brok.bcnt}', Menu(*[
+                    MenuItem(f'{val}', sval('bcnt', val), checked=eval('bcnt', val), radio=True)
+                    for val in (10, 30, 50, 70, 90)
+                ])),
+                MenuItem(lambda _: f'{self("knew")}: {self.brok.knew}', edit('opts.!knew')),
+                MenuItem(lambda _: f'{self("ktog")}: {self.brok.ktog}', edit('opts.!ktog')),
+                MenuItem(lambda _: f'{self("kdel")}: {self.brok.kdel}', edit('opts.!kdel')),
+                MenuItem(lambda _: f'{self("proc")}: {self.brok.proc}', edit('opts.pname')),
+            )),
+            MenuItem(lambda _: self('refresh'), lambda icon: icon.update_menu()),
+            Menu.SEPARATOR,
+            MenuItem(lambda _: self(
+                'manual' if not isinstance(self.brok.start, bool) and self.brok.proc
+                else 'stop' if self.brok.start else 'start'
+            ), lambda: self.after(0, self.sync_process, False)),
+            MenuItem(lambda _: self('create'), self.on_create),
+            *[
+                MenuItem(lambda _, act=act: self(act), Menu(lambda *_, act=act: [
+                    MenuItem(f'{i:2d}: {snap.path.stem}', arun(act, str(snap.path)))
+                    for i, snap in enumerate(self.brok.snaps.values(), 1)
+                ])) for act in ('restore', 'export', 'delete')
+            ],
+            Menu.SEPARATOR,
+            MenuItem(lambda _: self('exit'), self.on_destroy),
+        ]
 
     def init_path(self, P: int = 10) -> ttk.Frame:
         frame = ttk.Frame(self, name='path', padding=(P, P, P, P // 2))
         frame.columnconfigure(1, weight=1)
-        for i, key in enumerate(['sdir', 'bdir']):
+        for i, key in enumerate(('sdir', 'bdir')):
             def select(v=self.vars[key]) -> None:
-                v.set(filedialog.askdirectory(initialdir=v.get()) or v.get())
+                if (val := filedialog.askdirectory(initialdir=str(v.get()))):
+                    v.set(val)
             var = self.vars[key]
             for j, elem in enumerate([
                 ttk.Label(frame, name=key),
@@ -2565,6 +3097,8 @@ class SnapGUI(ttk.Window, UIMixin):
             ttk.Spinbox(frame, textvariable=self.vars['bcnt'], to=999, width=5),
             ttk.Label(frame, name='port'),
             ttk.Spinbox(frame, textvariable=self.vars['port'], to=99999, width=5),
+            ttk.Label(frame, name='tray'),
+            ttk.Checkbutton(frame, variable=self.vars['tray'], bootstyle='round-toggle'),
             ttk.Label(frame, name='knew'),
             ttk.Button(frame, name='!knew', command=lambda: self.on_record('knew')),
             ttk.Label(frame, name='ktog'),
@@ -2581,7 +3115,7 @@ class SnapGUI(ttk.Window, UIMixin):
             ttk.Entry(frame, textvariable=self.vars['pimg'], width=15),
         ]):
             elem.grid(row=i // 2, column=i % 2, sticky='we'[i % 2], padx=P, pady=P // 2)
-        for name in ['knew', 'ktog', 'kdel']:
+        for name in ('knew', 'ktog', 'kdel'):
             text = self.vars[name].get() or 'click to set'
             self[f'opts.{name}'].bind('<Button-1>', lambda e, n=name: self.on_record(n))
             self[f'opts.!{name}'].config(text=text, bootstyle='link')
@@ -2596,9 +3130,9 @@ class SnapGUI(ttk.Window, UIMixin):
         tree = ttk.Treeview(frame, name='tree', columns=['type', 'size'], selectmode='browse')
         tree.column('#0', width=320)
         tree.heading('type', anchor='center')
-        tree.column('type', width=100, anchor='center', stretch='no')
+        tree.column('type', width=100, anchor='center', stretch=False)
         tree.heading('size', anchor='e')
-        tree.column('size', width=120, anchor='e', stretch='no')
+        tree.column('size', width=120, anchor='e', stretch=False)
         tree.bind('<<TreeviewSelect>>', self.on_select)
         tree.bind('<F2>', lambda e: e.widget.selection() and self.on_rename())
         tree.bind('<F5>', lambda e: self.brok.on_snaps(True))
@@ -2618,13 +3152,12 @@ class SnapGUI(ttk.Window, UIMixin):
         frame = ttk.Frame(self, name='list', padding=(0, 0, P, 0))
         frame.rowconfigure(1, weight=1)
         pimg = ttk.Label(frame, name='!preview', anchor='center', cursor='sizing')
-        pimg.data = {'path': None, 'image': None, 'tkimg': None}
         tree = ttk.Treeview(frame, name='tree', columns=['size', 'mtime'])
         tree.column('#0', width=300)
         tree.heading('size', anchor='e')
-        tree.column('size', width=120, anchor='e', stretch='no')
+        tree.column('size', width=120, anchor='e', stretch=False)
         tree.heading('mtime', anchor='center')
-        tree.column('mtime', width=230, anchor='center', stretch='no')
+        tree.column('mtime', width=230, anchor='center', stretch=False)
         tree.bind('<<TreeviewSelect>>', self.on_select)
         tree.bind('<<TreeviewOpen>>', lambda e: self.add_leaf({tree.focus()}))
         tree.tag_bind('c', '<<TreeviewOpen>>', lambda e: tree.item(tree.focus(), tags=('o', )))
@@ -2637,7 +3170,7 @@ class SnapGUI(ttk.Window, UIMixin):
         tree.grid(row=1, column=0, columnspan=3, sticky='nsew', padx=P, pady=(P // 2, P))
         pimg.grid(row=0, column=0, columnspan=3, sticky='ew', padx=P, pady=(P // 2, P))
         pimg.bind('<Configure>', self.on_preview)
-        pimg.bind('<Double-1>', lambda e: pimg.data['image'] and pimg.data['image'].show())
+        pimg.bind('<Double-1>', lambda e: self.pctx.image and self.pctx.image.show())
         pimg.grid_remove()
         for i, elem in enumerate([
             ttk.Button(frame, name='restore', command=self.on_restore),
@@ -2674,24 +3207,33 @@ class SnapGUI(ttk.Window, UIMixin):
         self.sync_language()
         threading.excepthook = self.report_callback_exception
 
+    def safe(self, func: typing.Callable, *args) -> None:
+        if func is self.safe:
+            pass
+        elif threading.current_thread() != threading.main_thread():
+            self.after(0, func, *args)
+        else:
+            func(*args)
+
     def log(
-        self, msg: typing.Any = '', style: str = 'info',
-        timeout: int = 8000, history: bool = False
+        self, msg: typing.Any = '', style: str = 'info', timeout: int = 8000, history: bool = False
     ) -> None:
         '''display message on status label for specified timeout'''
         if msg:
-            self.stat.config(bootstyle=style, text=str(msg))
+            if style in ['notify', 'warning', 'danger'] and self.tray.visible > self.visible:
+                self.tray.notify(msg)
+            self.stat.config(bootstyle='info' if style == 'notify' else style, text=str(msg))
         if history and msg:
             self.set_state(self.logs._text, True)
             self.logs.insert('end', f'[{strftime()}] {msg}\n')
             self.logs.see('end')
             self.set_state(self.logs._text, False)
         if timeout:
-            if hasattr(self, 'logid'):
-                self.after_cancel(self.logid)
-            self.logid = self.after(timeout, self.log, self('ready'), 'primary', 0)
+            if hasattr(self, '_logid'):
+                self.after_cancel(self._logid)
+            self._logid = self.after(timeout, self.log, self('ready'), 'primary', 0)
 
-    def report_callback_exception(self, *args) -> None:
+    def report_callback_exception(self, *args) -> None:  # ty: ignore[incompatible-mutable-override]
         '''override to log exceptions'''
         if isinstance(args[0], threading.ExceptHookArgs):
             msg = f'{self("error")}: {args[0].exc_value}'
@@ -2707,7 +3249,7 @@ class SnapGUI(ttk.Window, UIMixin):
         '''enable or disable a widget'''
         if isinstance(w, str):
             w = self[w]
-        w.config(state='normal' if enable else 'disabled')
+        w['state'] = 'normal' if enable else 'disabled'
         return bool(enable)
 
     def set_wndproc(self) -> None:
@@ -2729,21 +3271,23 @@ class SnapGUI(ttk.Window, UIMixin):
             # thread state is NULL) Python runtime state: initialized
             if msg == 0x02E0 or msg == 0x02E3:  # WM_DPICHANGED[_AFTERPARENT]
                 def wrapper(dpi: int) -> None:
-                    old, new = self._old_scale, (dpi / 96) or self.winfo_scale()
+                    old, new = self._old_scale, (dpi / 96) or self.winfo_scale(hwnd)
                     with suppress(Exception):
                         if old != new:
                             self.on_dpichange(old, new)
                     self._old_scale = new
                 self.after(0, wrapper, ((wparam >> 16) & 0xFFFF + (wparam & 0xFFFF)) // 2)
             return user32.CallWindowProcW(self._old_wndproc, hwnd, msg, wparam, lparam)
-        self._old_scale = self.winfo_scale()
-        self._old_wndproc = user32.SetWindowLongPtrW(self._root().winfo_id(), -4, callback)
+        w = self
+        while w.master is not None:
+            w = w.master
+        self._old_scale = self.winfo_scale(w.winfo_id())
+        self._old_wndproc = user32.SetWindowLongPtrW(w.winfo_id(), -4, callback)
         self._new_wndproc = callback            # save to avoid gc
 
-    def winfo_scale(self) -> float:
+    def winfo_scale(self, hwnd: int) -> float:
         '''get window DPI scale factor (1 means 96DPI => 100%)'''
         wtypes = ctypes.wintypes
-        hwnd = wtypes.HWND(self._root().winfo_id())
         with suppress(Exception):
             if swnd := ctypes.windll.user32.GetDpiForWindow(hwnd) / 96:
                 return swnd
@@ -2779,7 +3323,7 @@ class SnapGUI(ttk.Window, UIMixin):
         if emoji not in self.emoji:
             tmp = Image.new('RGBA', (size * 4, size * 4))
             x1, y1, x2, y2 = ImageDraw.Draw(tmp).textbbox((0, 0), emoji, font=f)
-            img = Image.new('RGBA', (max(1, x2 - x1), max(1, y2 - y1)))
+            img = Image.new('RGBA', (max(1, int(x2 - x1)), max(1, int(y2 - y1))))
             ImageDraw.Draw(img).text((-x1, -y1), emoji, font=f, embedded_color=True)
             self.emoji[emoji] = ImageTk.PhotoImage(img)
         return self.emoji[emoji]
@@ -2789,34 +3333,41 @@ class SnapGUI(ttk.Window, UIMixin):
         for name, child in (widget or self).children.items():
             if not name.startswith('!'):
                 if child.winfo_class() == 'Treeview':
+                    if typing.TYPE_CHECKING:
+                        child = typing.cast(ttk.Treeview, child)
                     for column in child['columns']:
                         child.heading(column, text=self(column))
                 elif child.winfo_class() in ['TLabel', 'TButton']:
-                    child.config(text=self(name.split('#')[0]))
+                    child['text'] = self(name.split('#')[0])
             self.sync_language(child)
 
     def sync_snaplist(self, force: bool = False) -> None:
         '''update snapshots in treeview'''
         tree = self['snap.tree']
         if force:
-            tree._last_selection = None
             tree.delete(*tree.get_children())
-        old, new = tree.get_children(), list(self.brok.snaps)
+            selection = self.sctx.pop('snap.tree', ())
+        old, new = tree.get_children(), self.brok.snaps
         tree.delete(*(p for p in old if p not in new))
-        for i, pstr in enumerate(p for p in new if p not in old):
-            snap = self.brok.snaps[pstr]
-            size = size_format(snap.size)
-            stype = self(snap.type)
-            tree.insert('', i, pstr, text=snap.name or snap.path.name, values=(stype, size))
-        if self.brok.snaps:
-            tree.heading('#0', text=f'{len(self.brok.snaps)}/{self.brok.bcnt} {self("snaps")}')
-        else:
-            tree.heading('#0', text='')
+        for i, (pstr, snap) in enumerate(new.items()):
+            stype, size = self(snap.type), size_format(snap.size)
+            if pstr in old:
+                tree.item(pstr, values=(stype, size))
+            else:
+                tree.insert('', i, pstr, text=snap.name or snap.path.name, values=(stype, size))
+        if force:
+            tree.selection_set(tuple(filter(tree.exists, selection)))
+        tree.heading('#0', text=f'{len(new)}/{self.brok.bcnt} {self("snaps")}' if new else '')
+        self.tray.visible and self.tray.update_menu()
 
     def sync_process(self, auto: bool | None = None) -> None:
         '''update process name and button style after optional toggle'''
         if auto is not None:
             self.brok.toggle_mode(auto)
+        if hasattr(self, '_last_start') and self._last_start is self.brok.start:
+            return
+        self._last_start = self.brok.start
+        self.tray.visible and self.tray.update_menu()
         if isinstance(self.brok.start, bool) or not self.brok.proc:
             t, b, p = self('stop' if self.brok.start else 'start'), 'primary', 'warning'
         else:
@@ -2830,7 +3381,7 @@ class SnapGUI(ttk.Window, UIMixin):
         self.set_state('path.browse#sdir', self.brok.sdir.is_dir())
         self.set_state('path.browse#bdir', self.brok.bdir.is_dir())
         snap = self.brok.snaps.get(next(iter(self['snap.tree'].selection()), None))
-        for wid in ['restore', 'export', 'delete']:
+        for wid in ('restore', 'export', 'delete'):
             self.set_state(f'list.{wid}', snap)
         self['list.restore'].config(bootstyle='warning' if self.brok.start > 1 else 'default')
 
@@ -2839,20 +3390,32 @@ class SnapGUI(ttk.Window, UIMixin):
             f.config(size=int(f.actual()['size'] / old * new))
         self.on_preview(True)
 
-    def on_destroy(self) -> None:
-        '''save config and exit'''
-        self.brok.config.path.name and self.brok.config.dump(self.brok.config.path)
-        self.destroy()
+    def on_visible(self, target: str | bool | None = None) -> None:
+        '''set or toggle GUI visibility'''
+        focus = target if isinstance(target, str) else ''
+        visible = not self.visible if isinstance(target, (Icon, type(None))) else bool(target)
+        if visible:
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+            self.tray.visible = self.brok.tray
+            with suppress(KeyError):
+                focus and self[focus].focus_set()
+        elif self.visible > visible:
+            self.tray.visible = True
+            self.withdraw()
+            self.tray.notify('Program is running in background')
+        self.visible = visible
+        self.tray.visible and self.tray.update_menu()
 
-    def on_collapse(self, e: tk.Widget, vertical: bool = True) -> typing.Callable[[], None]:
-        '''collapse the widget vertically or horizontally'''
-        def wrapper() -> None:
-            v = -1 if e.winfo_viewable() else 1
-            e.grid_remove() if v == -1 else e.grid()
-            W, H = self.winfo_width(), self.winfo_height()
-            w, h = e.winfo_reqwidth(), e.winfo_reqheight()
-            self.geometry(f'{W}x{H + v * h}' if vertical else f'{W + v * w}x{H}')
-        return wrapper
+    def on_destroy(self, icon: Icon | None = None) -> bool | None:
+        '''save config and exit'''
+        if icon is None and self.brok.tray:
+            self.on_visible(False)
+            return False  # prevent exit
+        self.brok.config.path.name and self.brok.config.dump(self.brok.config.path)
+        self.safe(self.tray.stop)
+        icon and self.safe(self.destroy)
 
     def on_render(self) -> None:
         '''move window to screen center'''
@@ -2865,32 +3428,49 @@ class SnapGUI(ttk.Window, UIMixin):
         self.minsize(self.winfo_width(), self.winfo_height())
         self.brok.on_snaps(self.sync_snaplist)
         self.log(timeout=1)
+        if MACOSYS:
+            self.createcommand('tk::mac::ReopenApplication', self.deiconify)
+            self.tray.run_detached(lambda icon: setattr(icon, 'visible', self.brok.tray))
+        else:
+            threading.Thread(target=self.tray.run, args=(
+                lambda icon: setattr(icon, 'visible', self.brok.tray),
+            ), daemon=True).start()
 
-    def on_record(self, name: str) -> None:
-        '''record hotkey and update config'''
-        btn = self[f'opts.!{name}']
-        if btn.instate(['disabled']):
-            return
-
+    def on_collapse(self, e: tk.Widget, vertical: bool = True) -> typing.Callable[[], None]:
+        '''collapse the widget vertically or horizontally'''
         def wrapper() -> None:
+            v = -1 if e.winfo_viewable() else 1
+            e.grid_remove() if v == -1 else e.grid()
+            W, H = self.winfo_width(), self.winfo_height()
+            w, h = e.winfo_reqwidth(), e.winfo_reqheight()
+            self.geometry(f'{W}x{H + v * h}' if vertical else f'{W + v * w}x{H}')
+        return wrapper
+
+    def on_record(self, name: typing.Literal["knew", "ktog", "kdel"]) -> None:
+        '''record hotkey and update config'''
+        def wrapper(btn) -> None:
             self.set_state(btn, False)
             btn.config(text='esc to cancel')
             self.vars[name].set(self.brok.on_hotkey(name, log=lambda t: btn.config(text=t)))
             btn.config(text=self.vars[name].get() or 'click to set')
             self.set_state(btn, True)
-        threading.Thread(target=wrapper, name='record-hotkey', daemon=True).start()
+        btn = self[f'opts.!{name}']
+        if str(btn['state']) == 'disabled':
+            return
+        threading.Thread(target=wrapper, name='record-hotkey', args=(btn,), daemon=True).start()
 
     def on_config(self, key: str, *_) -> None:
         '''sync between UI and config data'''
         try:
             old, new = self.brok[key], self.vars[key].get()
-            if str(old) == str(new):
+            if str(old) == str(new):                                    # avoid recursive call
                 return
             self.brok[key] = new
-            val = self.brok[key]  # value maybe formatted
+            val = self.brok[key]                                        # value maybe formatted
             if key == 'lang':
+                self._last_start = None                                 # clear cache
+                self.sync_snaplist(True)
                 self.sync_language()
-                self.sync_snaplist()
                 self.sync_process()
                 self.log(timeout=1)
             elif key == 'proc':
@@ -2901,11 +3481,14 @@ class SnapGUI(ttk.Window, UIMixin):
                 self.set_state('opts.sbox', val)
             elif key in ['sdir', 'bdir']:
                 self.sync_buttons()
+            elif key == 'tray':
+                self.tray.visible = val
+            self.tray.visible and self.tray.update_menu()
             self.log(f'{self(key)} = {val}', history=True)
         except Exception as e:
             self.log(e, 'danger', history=True)
         finally:
-            self.after(50, lambda: self.vars[key].set(self.brok[key]))  # recursive
+            self.after(50, lambda: self.vars[key].set(self.brok[key]))  # sync back to UI
 
     def add_leaf(self, parents: set[str]) -> None:
         snap = self.brok.snaps[self['snap.tree'].selection()[0]]
@@ -2918,48 +3501,49 @@ class SnapGUI(ttk.Window, UIMixin):
                 tree.delete(head + '.dummy')
             if tree.exists(rel):
                 break                   # already loaded
-            path, dsize, rsize, mtime = snap.info[rel]
-            tree.insert(head, 'end', id=rel, text=tail, values=(
-                size_format(dsize), mtime and strftime(mtime) or ''
-            ), tags=('f', ))
+            path, mtime, rsize, dsize = snap.flat[rel]
+            rsize, mtime = size_format(rsize), mtime and strftime(mtime) or ''
+            tree.insert(head, 'end', id=rel, text=tail, values=(rsize, mtime), tags=('f', ))
             with suppress(Exception):
                 assert rel == self.brok.pimg and path.is_file()
                 self.on_preview(path)
 
     def on_select(self, e: tk.Event) -> None:
         '''handle treeview select event'''
-        if e.widget.selection() == getattr(e.widget, '_last_selection', None):
+        widget = typing.cast(ttk.Treeview, e.widget)
+        name = widget.winfo_pathname(widget.winfo_id())[1:]
+        if widget.selection() == self.sctx.get(name):
             return
-        selection = e.widget._last_selection = e.widget.selection()
-        if e.widget is self['snap.tree']:
-            tree = self['list.tree']
+        selection = self.sctx[name] = widget.selection()
+        if name == 'snap.tree':
+            tree = typing.cast(ttk.Treeview, self['list.tree'])
             snap = self.brok.snaps.get(next(iter(selection), None))
             item = set(tree.selection())
             tree.delete(*tree.get_children())
-            tree._last_selection = None
+            self.sctx.pop('list.tree', None)
             self.on_preview(getattr(snap, 'view', False))
             self.sync_buttons()
             if not snap:
                 return tree.heading('#0', text='')
             parents = item | {str(p) for i in item for p in Path(i).parents[:-1]}
-            for rel, (nfile, tsize, mtime) in snap.dirs.items():
+            for rel, (nfile, mtime, rsize, _) in snap.dirs.items():
                 head, tail = os.path.split(rel)
                 tree.insert(head, 'end', id=rel, text=tail, values=(
-                    size_format(tsize), mtime and strftime(mtime) or ''
+                    size_format(rsize), mtime and strftime(mtime) or ''
                 ), open=rel in parents, tags=('co'[rel in parents], ))
                 nfile and tree.insert(rel, 'end', id=rel + '.dummy', tags=('d', ))
             self.add_leaf(parents)
             tree.heading('#0', text=f'{snap.fcnt} {self("files")}')
             tree.selection_set(tuple(filter(tree.exists, item)))
-        elif e.widget is self['list.tree']:
+        elif name == 'list.tree':
             snap = self.brok.snaps[self['snap.tree'].selection()[0]]
             for rel in selection if self.brok.pimg else []:
-                if rel not in snap.info:  # dirs
+                if rel not in snap.flat:  # dirs
                     pimg = str(Path(rel) / self.brok.pimg)
-                    if pimg not in snap.info:
+                    if pimg not in snap.flat:
                         continue
                     rel = pimg
-                path = snap.info[rel][0]
+                path = snap.flat[rel][0]
                 if rel.endswith(self.brok.pimg) and path.is_file():
                     self.on_preview(path)
                     break
@@ -2967,51 +3551,49 @@ class SnapGUI(ttk.Window, UIMixin):
                 if not selection:
                     self.on_preview(snap.view)
 
-    def on_preview(self, e: tk.Event | Image.Image | Path | bool = False) -> None:
-        '''preview image of snapshot specified by SnapConfig.preview_filepath'''
+    def on_resize(self) -> None:
+        if typing.TYPE_CHECKING and not self.pctx.image:
+            return
         pimg = self['list.!preview']
-        data = pimg.data
-        last = data['image']
-        if isinstance(e, Image.Image):                      # show screenshot
-            if hasattr(e, 'filename'):
-                return self.on_preview(Path(e.filename))
-            data.update({'path': None, 'image': e})
-            if not last:
-                return pimg.grid()
-        elif isinstance(e, Path):                           # show thumbnail
-            if data['path'] == e:
-                return
-            elif e.suffix == '.zstd':
-                with zstd.open(e, 'rb') as fin:
-                    data.update({'path': e, 'image': Image.open(fin).copy()})
-            else:
-                data.update({'path': e, 'image': Image.open(e).copy()})
-            if not last:
-                return pimg.grid()
-        elif not e or not data['image']:                    # hide preview
-            data['path'] = data['image'] = data['tkimg'] = None
-            return pimg.grid_remove()
-        size = (
+        size = self.pctx.fit(
             max(1, self['list.tree'].winfo_width() - 4),
             max(1, min(self['opts'].winfo_height(), self['list'].winfo_height() / 2))
         )
-        if size != data['image'].size:                      # resize widget
-            tmp = data['image'].copy()
-            tmp.thumbnail(size, Image.Resampling.LANCZOS)   # FIXME: debounce
-            data['tkimg'] = ImageTk.PhotoImage(tmp)         # save to avoid gc
-        elif not data['tkimg']:
-            data['tkimg'] = ImageTk.PhotoImage(data['image'])
-        pimg.config(image=data['tkimg'])
+        if size == self.pctx.size and self.pctx.sized:  # no change
+            return
+        if size == self.pctx.image.size:                # show origin
+            tkimg = ImageTk.PhotoImage(self.pctx.image)
+        else:                                           # thumbnail
+            tkimg = ImageTk.PhotoImage(self.pctx.image.resize(size, Image.Resampling.LANCZOS))
+        self.pctx.size, self.pctx.sized = size, tkimg   # avoid garbage collection
+        pimg.config(image=tkimg)
+
+    def on_preview(self, e: tk.Event | Image.Image | Path | bool = False) -> None:
+        '''preview image of snapshot specified by SnapConfig.preview_filepath'''
+        pimg = self['list.!preview']
+        if isinstance(e, tk.Event):
+            if not pimg.grid_info():
+                return
+        elif not self.pctx.load(e):
+            if hasattr(self, '_prvid'):
+                self.after_cancel(self._prvid)
+            return pimg.grid_remove()
+        else:
+            pimg.grid()
+        if hasattr(self, '_prvid'):
+            self.after_cancel(self._prvid)
+        self._prvid = self.after(50, self.on_resize)
 
     def on_service(self, widget: str, task: typing.Callable[..., Path], *a, **k) -> None:
         '''run the service in a separate thread'''
-        def wrapper() -> None:
+        def wrapper(title: str = widget.split('.')[-1]) -> None:
+            self.log(f'{self(title)}', 'notify')
             self.set_state(widget, False)
             ts = time.perf_counter()
             path = task(*a, **k, log=lambda p, c: self.log(f'{c:7.2%} {p}', timeout=0))
             dt = time.perf_counter() - ts
-            self.log(f'{self(widget.split(".")[-1])}: {path} ({dt:.2f}s)', history=True)
             self.set_state(widget, True)
+            self.log(f'{self(title)}: {path} ({dt:.2f}s)', 'notify', history=True)
             self.brok.on_snaps(True)
             if 'create' not in widget and 'delete' not in widget:
                 self.sync_buttons()
@@ -3021,35 +3603,35 @@ class SnapGUI(ttk.Window, UIMixin):
         '''create a manual snapshot'''
         self.on_service('snap.create', self.brok.create)
 
-    def on_restore(self) -> None:
+    def on_restore(self, record: str | None = None) -> None:
         '''restore the selected snapshot'''
         if self.brok.start > 1:
-            self.log('Do NOT restore snapshots when game is running!', 'warning')
-        record = Path(self['snap.tree'].selection()[0])
+            self.log('It is UNSAFE to restore snapshots when game is running!', 'danger')
+        record = record or self['snap.tree'].selection()[0]
         member = self['list.tree'].selection()
-        message = '\n- '.join([str(record), *member[:10]])
+        message = '\n- '.join([record, *member[:10]])
         if len(member) > 10:
             message += f'\nand {len(member) - 10} more paths'
         if messagebox.askyesno(self('restore') + '?', message, icon='warning'):
-            self.on_service('list.restore', self.brok.restore, record, member)
+            self.on_service('list.restore', self.brok.restore, record, *member)
 
-    def on_export(self) -> None:
+    def on_export(self, record: str | Path | None = None) -> None:
         '''export the selected snapshot'''
-        record = Path(self['snap.tree'].selection()[0])
+        record = Path(record or self['snap.tree'].selection()[0])
         if path := filedialog.asksaveasfilename(
             defaultextension='.zip', initialdir='~/Downloads', initialfile=record.stem
         ):
             self.on_service('list.export', self.brok.export, record, path)
 
-    def on_delete(self) -> None:
+    def on_delete(self, record: str | None = None) -> None:
         '''delete the selected snapshot'''
-        record = Path(self['snap.tree'].selection()[0])
+        record = record or self['snap.tree'].selection()[0]
         if messagebox.askyesno(self('delete') + '?', record, icon='warning'):
             self.on_service('list.delete', self.brok.delete, record)
 
-    def on_rename(self) -> None:
+    def on_rename(self, record: str | None = None) -> None:
         '''rename the selected snapshot'''
-        snap = self.brok.snaps.get(self['snap.tree'].selection()[0])
+        snap = self.brok.snaps.get(record or self['snap.tree'].selection()[0])
         if snap and snap.path and (name := simpledialog.askstring(
             self('rename'), snap.path.name + (f'\n - {snap.name}' if snap.name else '')
         )) not in (None, snap.name):
@@ -3059,7 +3641,7 @@ class SnapGUI(ttk.Window, UIMixin):
             self['snap.tree'].item(str(snap.path), text=snap.name or snap.path.name)
 
 
-def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, int, str, Path]]]:
+def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, float, str, int, Path]]]:
     '''search mods under root and filter by optional game id'''
     gstr = gid and str(gid) or ''
     mods, cache = {}, {}
@@ -3085,7 +3667,7 @@ def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, int, str, P
                     size = cache[workshop.name]['size']
                     mtime = cache[workshop.name]['timeupdated']
                 else:
-                    size = sum(map(lambda p: p.is_file() and p.stat().st_size, mod.rglob('*')))
+                    size = tree_stat(mod, 0, 'size', lambda a, b: a + b)
                     mtime = mod.stat().st_mtime
                 lst.append((wid, mtime, mod.name, size, mod))
     if not mods:
@@ -3096,7 +3678,7 @@ def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, int, str, P
     return mods
 
 
-def steam_cmd(cmd: Path, yes: bool = False) -> Path | None:
+def steam_cmd(cmd: Path, yes: bool = False, ext: str = ('.sh', '.exe')[WINDOWS]) -> Path | None:
     '''
     Validate SteamCMD executable or download and install if not found.
 
@@ -3116,7 +3698,7 @@ def steam_cmd(cmd: Path, yes: bool = False) -> Path | None:
     ).lower() != 'y':
         return logger.error(f'Invalid SteamCMD: {cmd}')
     suffix = {'Darwin': '_osx.tar.gz', 'Linux': '_linux.tar.gz'}.get(platform.system(), '.zip')
-    cmd = cmd.parent / f'steamcmd{steam_cmd.suffix}'
+    cmd = cmd.parent / f'steamcmd{ext}'
     try:
         path, msg = urllib.request.urlretrieve(
             f'https://steamcdn-a.akamaihd.net/client/installer/steamcmd{suffix}',
@@ -3130,9 +3712,6 @@ def steam_cmd(cmd: Path, yes: bool = False) -> Path | None:
     except Exception:
         cmd.unlink(missing_ok=True)
         logger.exception('Install SteamCMD failed')
-
-
-steam_cmd.suffix = '.exe' if WINDOWS else '.sh'
 
 
 def steam_post(api: str, data: dict, timeout: int = 3) -> dict:
@@ -3214,9 +3793,9 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
             if not args.verbose:
                 continue
             lst = sorted(lst, key=lambda d: d[{'TIME': 1, 'NAME': 2, 'SIZE': 3}.get(args.sort, 0)])
-            for i, (wid, mtime, name, size, path) in enumerate(lst):
+            for wid, mtime, name, size, path in lst:
                 slink, flink = steam_link(wid), local_link(path, name)
-                if mtime > tree_mtime(path, path.stat().st_mtime):
+                if mtime > tree_stat(path, path.stat().st_mtime):
                     flink = f'[dim]{flink}[/dim]'
                 rprint(f'   - [{slink}] {size_format(size):>9s} {strftime(mtime)} {flink}')
         return
@@ -3247,9 +3826,7 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
                     logger.debug(line)
                 if 'success' not in line.lower():
                     continue
-                for wid in (matched := dict(
-                    map(int, pair) for pair in tpl.findall(line)
-                )).keys():
+                for wid in (matched := dict((int(w), s) for (w, s) in tpl.findall(line))).keys():
                     if wid not in wids:
                         matched = {}
                 if not matched and not args.verbose:
@@ -3257,7 +3834,7 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
                 for wid, size in matched.items():
                     if wid in done:
                         continue
-                    size = size_format(done.setdefault(wid, size))
+                    size = size_format(int(done.setdefault(wid, size)))
                     logger.info(f'{len(done)}/{len(wids)} downloaded {steam_link(wid)} {size}')
     if args.copy:
         games = find_mods(cdir)
@@ -3267,7 +3844,7 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
             args.gid = list(games)[0]
         elif not args.gid:
             return logger.warning(f'Choose game ID from {list(games)}')
-        mods = {path: name for w, m, name, s, path in games[args.gid]}
+        mods = {path: name for _, _, name, _, path in games[args.gid]}
         olds = {m.name for m in os.scandir(args.copy) if m.is_dir()}
         logger.info(f'Syncing {len(mods)} mods for game {args.gid}')
         with poolmap(mods) as pmap:
@@ -3283,7 +3860,7 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
 
 
 try:
-    from packaging.version import Versio as Version
+    from packaging.version import Version
 except Exception:
     @functools.total_ordering
     class Version:
@@ -3326,8 +3903,8 @@ except Exception:
             if self._ver[:3] != o._ver[:3]:
                 return self._ver[:3] < o._ver[:3]
             if self._ver[3] is not None and o._ver[3] is not None:
-                aparts, bparts = self._ver[3].split('.'), o._ver[3].split('.')
-                for a, b in zip(aparts, bparts):
+                aparts, bparts = typing.cast(str, self._ver[3]).split('.'), o._ver[3].split('.')
+                for a, b in zip(aparts, bparts, strict=False):
                     if a != b:
                         if a.isdigit() and b.isdigit():
                             return int(a) < int(b)
@@ -3336,18 +3913,16 @@ except Exception:
             return self._ver[3] is not None and o._ver[3] is None
 
 
-def asset_name(
-    tpl: str = '{name}-{ver}-{plat}-{arch}{ext}', version: str | Version = VERSION
-) -> str:
+def asset_name(tpl: str = '{name}-{ver}-{plat}-{arch}{ext}', **k) -> str:
     system, machine = platform.system().lower(), platform.machine().lower()
     if machine in ('arm', 'armv8', 'aarch64'):
         machine = 'arm64'
     if machine in ('x64', 'win64', 'x86_64', 'x86-64'):
         machine = 'amd64'
-    return tpl.format(
-        name=PROJECT, ver=version, ext='.exe' if WINDOWS else '',
-        plat='macos' if system == 'darwin' else system, arch=machine or 'amd64',
-    ).strip()
+    return tpl.format(**{
+        'name': PROJECT, 'ver': VERSION, 'ext': '.exe' if WINDOWS else '',
+        'plat': 'macos' if system == 'darwin' else system, 'arch': machine or 'amd64', **k
+    }).strip()
 
 
 def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
@@ -3363,7 +3938,7 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
         else:
             path = current
         if path.parent != args.gen:
-            src, path = path, shutil.copy2(path, args.gen.mkdirp() / path.name)
+            src, path = path, Path(shutil.copy2(path, args.gen.mkdirp() / path.name))
             logger.info(f'Copied {src} => {path}')
         if '{name}' not in args.match:
             args.match = ('{name}-' + args.match).replace('--', '-')
@@ -3374,8 +3949,7 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
             'updated_at': strftime(path.stat().st_mtime, '%FT%XZ'),
             'browser_download_url': path.name,
         }]}, args.gen / 'latest')
-        logger.info(info.read_text())
-        return 'Test with --url=' + info.parent.as_uri()
+        return logger.info(f'{info.read_text()}\nTest with --url={info.parent.as_uri()}')
     if args.ppid:
         logger.info(f'Welcome to v{VERSION}')
         if not args.keep:
@@ -3397,10 +3971,10 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
         newver = Version(data['tag_name'])
     except Exception:
         return logger.exception(f'Failed to fetch version from {args.url or args.repo}')
-    if not args.force and newver <= VERSION:
+    if not args.force and newver <= Version(VERSION):
         return logger.info(f'Skip version v{newver}')
     logger.info(f'Found verseion v{newver} (current v{VERSION})')
-    suffix = asset_name(args.match, newver)
+    suffix = asset_name(args.match, ver=newver)
     for asset in assets:
         if asset['name'].endswith(suffix):
             break
@@ -3412,22 +3986,25 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
     logger.info(f'Found {asset["name"]} {size_format(asset["size"])} {asset["updated_at"]}')
     url = urllib.parse.urljoin(args.url or '', asset['browser_download_url'])
     target = BASEDIR / Path(asset['name']).name
-    digest, _, hval = str(asset['digest']).lower().partition(':')
+    digest, colon, hval = str(asset['digest']).lower().partition(':')
     for i in range(2):
         try:
-            hasher = hashlib.new(digest) if digest in hashlib.algorithms_available else None
+            hobj = hashlib.new(digest) if digest in hashlib.algorithms_available else None
+            name = urllib.parse.urlparse(url).path
             with urllib.request.urlopen(url, timeout=10) as rep, open(target, 'wb') as f:
-                total = int(rep.headers.get('Content-Length', asset['size']))
-                while buf := rep.read(shutil.COPY_BUFSIZE):
-                    f.write(buf)
-                    hasher and hasher.update(buf)
-                    logger.debug(f'Downloading {100 * f.tell() / total:6.2f}%')
-            if hasher and hasher.hexdigest() != hval:
+                pos, tot = 0, int(rep.headers.get('Content-Length', asset['size']))
+                while buf := rep.read(BUFSIZE):
+                    pos += f.write(buf)
+                    hobj and hobj.update(buf)
+                    print(f'\r\033[K[{strftime()}] {i} {name} {pos / tot:.2f}%', end='', flush=True)
+                print()
+            if hobj and hobj.hexdigest() != hval:
                 target.unlink()
                 return logger.error(f'Download failed: {digest} does not match')
             logger.info(f'Downloaded {target}')
             break
         except (KeyboardInterrupt, Exception) as e:
+            print()
             target.unlink(missing_ok=True)
             if isinstance(e, TimeoutError) and url.startswith('https://github.com/'):
                 url = f'https://gh-proxy.com/{url}'
@@ -3473,47 +4050,45 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
     except Exception:
         target.unlink()
         return logger.exception('Failed to replace executable')
-    argv = [str(target), sys.argv[1], '--ppid', str(os.getpid()), *args.args]
+    argv = [str(target), *sys.argv[1:], '--ppid', str(os.getpid())]
     logger.info(f'Goodbye from v{VERSION}')
     return os.execv(argv[0], argv) if ONEFILE else logger.debug(f'Running {argv}')
 
 
-def run_pack(*a) -> None:
+def run_pack(*_) -> None:
     '''find and rename and test artifacts'''
-    base = BASEDIR / 'build' / PROJECT
-    dst = (BASEDIR / 'dist').mkdirp() / asset_name()
-    dzip = dst.with_suffix('.zip') if WINDOWS else Path(f'{dst}.zip')
-    for src in base.parent.iterdir():
+    dist, bsrc = (BASEDIR / 'dist').mkdirp(), BASEDIR / 'build' / PROJECT
+    bdst, bzip = dist / asset_name(), dist / asset_name(ext='.zip')
+    for src in bsrc.parent.iterdir():                   # filter installers
         if src.suffix.lower() in {'.msi', '.dmg', '.appimage'}:
-            shutil.copy2(src, dst.with_suffix(src.suffix))
-    if (exe := base.with_suffix('.exe')).is_file():     # windows onefile
-        shutil.copy2(exe, dst)
-        with PZipFile(dzip, 'w', zipfile.ZIP_DEFLATED) as zf:
+            shutil.copy2(src, bdst.with_suffix(src.suffix))
+    if (exe := bsrc.with_suffix('.exe')).is_file():     # windows onefile
+        shutil.copy2(exe, bdst)
+        with PZipFile(bzip, 'w', zipfile.ZIP_DEFLATED) as zf:
             zf.write(exe, exe.name)
-            if (gui := base.with_name(f'{PROJECT}GUI.exe')).is_file():
+            if (gui := bsrc.with_name(f'{PROJECT}GUI.exe')).is_file():
                 zf.write(gui, gui.name)
-                shutil.copy2(gui, dst.with_name(dst.name.replace(PROJECT, f'{PROJECT}GUI')))
-    if (app := base.with_suffix('.app')).is_dir():      # macOS app bundle
+                shutil.copy2(gui, bdst.with_name(bdst.name.replace(PROJECT, f'{PROJECT}GUI')))
+    if (app := bsrc.with_suffix('.app')).is_dir():      # macOS app bundle
         macho = app / f'Contents/MacOS/{app.stem}'
         lprint(line_buffer(macho, 'test', force=False))
         if ditto := shutil.which('ditto'):
-            lprint(line_buffer(ditto, '-c', '-k', '--keepParent', app, dzip))
+            lprint(line_buffer(ditto, '-c', '-k', '--keepParent', app, bzip))
         else:
-            shutil.make_archive(dst.with_suffix(''), 'zip', app.parent, app.name)
-    if (elf := base.with_suffix('')).is_file():         # linux onefile
-        shutil.copy2(elf, dst)
-        with PZipFile(dzip, 'w', zipfile.ZIP_DEFLATED) as zf:
+            shutil.make_archive(str(bdst.with_suffix('')), 'zip', app.parent, app.name)
+    if (elf := bsrc.with_suffix('')).is_file():         # linux onefile
+        shutil.copy2(elf, bdst)
+        with PZipFile(bzip, 'w', zipfile.ZIP_DEFLATED) as zf:
             zf.write(elf, elf.name)
-    lprint(tree_files(base.parent, level=2))
-    lprint(tree_files(dzip.parent))
-    if dzip.is_file():
-        logger.info(f'Packed {dzip}')
-    if dst.is_file():
-        logger.info(f'Copied {dst}')
-        lprint(line_buffer(dst, 'test', force=False))
+    lprint(itertools.chain(tree_files(bsrc.parent, level=2), tree_files(bzip.parent, unpack=True)))
+    if bzip.is_file():
+        logger.info(f'Packed {bzip}')
+    if bdst.is_file():
+        logger.info(f'Copied {bdst}')
+        lprint(line_buffer(bdst, 'test', force=False))
 
 
-def run_test(*a) -> None:
+def run_test(*_) -> int:
     '''self-test and report errors'''
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
@@ -3528,19 +4103,19 @@ def run_test(*a) -> None:
         try:
             brok = SnapBroker(cfg)
             assert cfg.is_file(), 'config file is not created'
-            brok['knew'] = brok['ktog'] = brok['kdel'] = ''  # disable hotkey
+            brok['knew'] = brok['ktog'] = brok['kdel'] = ''     # disable hotkey
 
             logger.info('set sdir'.center(20, '-'))
             with suppress(ValueError):
                 brok['sdir'] = sdir
-                assert False, 'source directory must exist'
+                raise AssertionError('source directory must exist')
             sdir.mkdir()
             brok['sdir'] = sdir
 
             logger.info('set bdir'.center(20, '-'))
             with suppress(ValueError):
                 brok['bdir'] = brok.sdir / 'nested'
-                assert False, 'nested directory is not supported'
+                raise AssertionError('nested directory is not supported')
             brok['bdir'] = bdir
 
             logger.info('create'.center(20, '-'))
@@ -3548,43 +4123,48 @@ def run_test(*a) -> None:
             brok['excs'] = '*.py'
             brok.create()
             brok['excs'] = ''
-            assert len(brok.summary()) == 1, 'no snapshot created'
-            assert brok.summary()[0].fcnt == 0, 'files not excluded'
-
             text.write_text('foo')
             brok['incs'] = '*.md'
             brok.create()
             brok['incs'] = ''
-            assert len(brok.summary()) == 2, 'no snapshot created'
-            assert brok.summary()[0].fcnt == 1, 'files not included'
-            assert len(list(hdir.iterdir())) == 1, 'blob files not created'
-
-            # TODO: sdir is a file
+            text.write_bytes(random.randbytes(4096))            # load into memory
+            code.write_bytes(random.randbytes(BUFSIZE))         # with tempfile
+            brok.create()
+            snaps = brok.summary()
+            assert len(snaps) == 3, 'no snapshot created'
+            assert snaps[-1].fcnt == 0, 'files not excluded'
+            assert snaps[-2].fcnt == 1, 'files not included'
+            assert snaps[-3].fcnt == 2, 'files not compressed'
+            assert len(list(hdir.iterdir())) == 3, 'blob files not created'
 
             logger.info('watchdog'.center(20, '-'))
             brok['wintv'] = 1
             brok['watch'], brok['sched'] = True, False
             brok.start = True
+            logger.debug(f'Modifing {text}')
             text.write_text('bar')
-            time.sleep(1.5)
+            with brok._mutex:
+                brok._mutex.wait(2.5)
             brok.start = False
-            assert len(brok.summary()) == 3, 'new snapshot not created'
+            assert len(brok.summary()) == 4, 'new snapshot not created'
 
             logger.info('schedule'.center(20, '-'))
             brok['sintv'] = 1
             brok['watch'], brok['sched'] = False, True
             brok.start = True
-            time.sleep(1.5)
+            with brok._mutex:
+                brok._mutex.wait(1.5)
             brok.start = False
-            assert len(brok.summary()) == 4, 'new snapshot not created'
+            assert len(brok.summary()) == 5, 'new snapshot not created'
 
             logger.info('summary'.center(20, '-'))
             snaps = brok.summary()
-            assert id(brok.summary()) == id(brok.summary()), 'cache not working'
+            assert id(brok.summary()) == id(snaps), 'cache not working'
 
             logger.info('restore'.center(20, '-'))
             brok.restore(snaps[-2].path)
             assert text.read_text() == 'foo', 'snapshot not restored'
+            assert not code.exists(), 'code file not deleted'
 
             logger.info('export'.center(20, '-'))
             brok.export(snaps[0].path, out.with_suffix('.tgz'))
@@ -3593,22 +4173,32 @@ def run_test(*a) -> None:
             logger.info('delete'.center(20, '-'))
             brok.delete_latest()
             brok.delete_oldest()
-            assert len(brok.summary()) == 2, 'lsnapshot not deleted'
+            assert len(brok.summary()) == 3, 'snapshot not deleted'
 
-            logger.info('max count'.center(20, '-'))
+            logger.info('count'.center(20, '-'))
             brok['bcnt'] = 1
             brok.create()
             assert len(brok.summary()) == 1, 'snapshots not auto cleaned'
 
-            logger.info('file missing'.center(20, '-'))
+            logger.info('single'.center(20, '-'))
+            brok['sdir'] = text
+            brok.create()
+            brok['sdir'] = sdir
+            text.write_text('bar')
+            brok.restore(brok.summary()[0].path)
+            assert text.read_text() == 'foo', 'single file not restored'
+
+            logger.info('unrefs'.center(20, '-'))
             for x in hdir.iterdir():
                 x.unlink()
-            os.utime(brok.summary()[0].path)  # force cache miss
-            data = list(brok.summary()[0].info.values())[0]
-            assert not data[0].exists() or not any(data[1:]), 'blob files missing'
+            os.utime(brok.summary()[0].path)                    # force cache miss
+            flat = next(iter(brok.summary(check=True)[0].flat.values()))
+            assert not (flat[0].exists() or flat[-1]), 'blob files missing'
         except Exception:
             logger.exception('\n'.join(tree_files(base)))
             return 1
+        else:
+            return 0
         finally:
             logger.info('TEST DONE'.center(20, '-'))
 
@@ -3616,46 +4206,118 @@ def run_test(*a) -> None:
 def run_delete(args: argparse.Namespace, brok: SnapBroker) -> str:
     rst: list[Path] = brok.delete_all() if args.all else []
     rst += [brok.delete(path) for path in args.records]
-    rst += [brok.delete_latest() for _ in range(args.latest)]
-    rst += [brok.delete_oldest() for _ in range(args.oldest)]
+    rst += [p for p in (brok.delete_latest() for _ in range(args.latest)) if p]
+    rst += [p for p in (brok.delete_oldest() for _ in range(args.oldest)) if p]
     if not rst:
         return 'No snapshots to delete'
     return ('\n - ' if len(rst) > 1 else ' ').join(['Deleted', *map(str, rst)])
 
 
 def run_summary(args: argparse.Namespace, brok: SnapBroker) -> str:
-    snaps = brok.summary(detail=bool(args.size))
-    fwid = len(str(max((snap.fcnt for snap in snaps), default=0)))
-    for snap in snaps:
-        if args.size:
-            rsize, dsize = sum(v[1] for v in snap.flat.values()), snap.size
-            size = f'{size_format(dsize):>9s} <= {size_format(rsize):>9s} ({dsize / rsize:.2%})'
-        else:
-            size = ''
-        rprint(f'{strftime(snap.time)} {snap.type:6s} {snap.fcnt:{fwid}} files {size}')
-        if snap.name:
-            rprint(f' - rename: {snap.name}')
-        rprint(f' - source: {snap.sdir}\n - hashes: {snap.hdir}\n - record: {snap.path}\n')
+    snaps = brok.summary(check=args.check)
     if not snaps:
         return f'No snapshots under {brok.bdir}'
-    msg = f'Found {len(snaps)} of {brok.bcnt} max'.ljust(len(strftime()) + 1)
-    if args.size:
-        msg += f' Total {len({k for snap in snaps for k in snap.flat})} files'
-        dsize = sum(itertools.chain(
-            (snap.path.stat().st_size for snap in snaps),
-            {k: v[1] for snap in snaps for k, v in snap.info.items()}.values()
-        ))
-        msg += f' {size_format(dsize):>9s}'
+    fwid = len(str(max((snap.fcnt for snap in snaps), default=0)))
+    files, blobs, losts = set(), {}, {}
+    for snap in snaps[::-1]:
+        rprint(
+            f'{strftime(snap.time)} {snap.type:6s} {snap.fcnt:{fwid}} files '
+            f'{size_format(snap.sraw):>9s} => {size_format(snap.size):>9s} ' +
+            (f'({snap.size / snap.sraw:.2%})' if snap.sraw else '')
+        )
+        if args.check or args.verbose:
+            for rel, node in snap:
+                if node[2] and not node[3]:
+                    losts[node[0]] = rel
+                blobs[node[0]] = node[3]
+                files.add(rel)
+        warn = f' [red]({len(losts)} blobs lost)[/red]' if losts and not args.verbose else ''
+        if snap.name:
+            rprint(f' - rename: {snap.name}')
+        rprint(f' - source: {snap.sdir}\n - hashes: {snap.hdir}{warn}\n - record: {snap.path}')
+        for hval, rel in itertools.islice(losts.items(), args.verbose * 10):
+            rprint(f' - [red]missing {hval:016x}: {rel}[/red]')
+        rprint()
+        losts.clear()
+    msg = f'Found {len(snaps)} snapshots of {brok.bcnt} maximum'
+    if args.verbose:
+        msg += f'\nTotal {len(files)} files {len(blobs)} blobs {size_format(sum(blobs.values()))}'
     return msg
 
 
 def run_daemon(args: argparse.Namespace, brok: SnapBroker) -> None:
+    if args.cmd != 'start':
+        pidfile = PIDFile(args.pid, PIDFile.READONLY)
+        if not pidfile.opened or pidfile.lock(0):
+            return print('Daemon is not running')
+        if not (pid := pidfile.owner) or pidfile.owned:
+            return print(f'Unknown owner: {pidfile}')  # this should not happen
+        if args.cmd != 'stop':
+            return print(f'Daemon is running: PID {pid}')
+        name = f'{PROJECT.lower()}-{hashlib.md5(str(pidfile.path).encode()).hexdigest()[:8]}'
+        if not WINDOWS:
+            os.kill(pid, signal.SIGINT)
+        elif (hdlr := ctypes.windll.kernel32.OpenEventW(0x02, False, name)):
+            ctypes.windll.kernel32.SetEvent(hdlr)
+            ctypes.windll.kernel32.CloseHandle(hdlr)
+        else:
+            logger.error(f'OpenEventW failed: {ctypes.get_last_error()}')
+            os.kill(pid, signal.SIGTERM)
+        if pidfile.lock(3):         # daemon not stopped
+            print(f'Daemon at {pid} stopped')
+        elif pidfile.owner and not pidfile.owned:
+            os.kill(pidfile.owner, signal.SIGTERM)
+        else:
+            print(f'Daemon stop failed: {pidfile}')
+        return
     if not any(brok.srvs.values()):
-        logger.warning(f'Broker has nothing to do: check {args.config}')
-    logger.info(f'Running {PROJECT} in background: press Ctrl+C to stop')
-    with pidfile(args.pid), redirect(args.log):
-        while True:
-            time.sleep(1)
+        return print(f'Broker has nothing to do: check {args.config}')
+    if hasattr(os, 'fork'):
+        if os.fork() > 0:           # first fork, exit parent
+            os._exit(0)
+        os.setsid()                 # become a new session leader
+        if os.fork() > 0:           # second fork, exit child
+            os._exit(0)             # adopted by init process
+        os.umask(0)
+        os.chdir('/')
+    elif not WINDOWS:
+        return print('Daemonize is not supported')
+    elif '--daemonize' not in args.args:
+        if ONEFILE:
+            cmd = [sys.executable if getattr(sys, 'frozen', False) else sys.argv[0]]
+        else:
+            cmd = [sys.executable, abspath(__file__)]
+        proc = exec_command(
+            *cmd, *sys.argv[1:], '--daemonize',
+            cwd=os.environ.get('SYSTEMROOT'),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            startupinfo=subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW,
+                                               wShowWindow=subprocess.SW_HIDE),
+            creationflags=subprocess.DETACHED_PROCESS \
+                        | subprocess.CREATE_NO_WINDOW \
+                        | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        # should we wait for the daemon to start? sleep(3) for bootstrap and then try lock pidfile
+        return print(f'Daemon is running: PID {proc.pid}')
+    with redirect(args.log), PIDFile(args.pid) as pidfile:
+        run = threading.Event()
+        name = f'{PROJECT.lower()}-{hashlib.md5(str(pidfile.path).encode()).hexdigest()[:8]}'
+        def handler(s, _): (run.set(), print(f'Received {signal.strsignal(s)}, exiting'))
+        if not WINDOWS:
+            for signum in {signal.SIGINT, signal.SIGABRT} & signal.valid_signals():
+                signal.signal(signum, handler)
+        elif not (hdlr := ctypes.windll.kernel32.CreateEventW(None, True, False, name)):
+            logger.error(f'CreateEventW failed: {ctypes.get_last_error()}')
+            for signum in {signal.SIGINT, signal.SIGBREAK} & signal.valid_signals():
+                signal.signal(signum, handler)
+        elif ctypes.windll.kernel32.WaitForSingleObject(hdlr, 0xFFFFFFFF) == 0:  # WAIT_OBJECT_0
+            ctypes.windll.kernel32.ResetEvent(hdlr)
+            ctypes.windll.kernel32.CloseHandle(hdlr)
+            run.set()
+        run.wait()
 
 
 def run_gui(_: argparse.Namespace, brok: SnapBroker) -> None:
@@ -3667,11 +4329,17 @@ def run_gui(_: argparse.Namespace, brok: SnapBroker) -> None:
 
 
 class ArgumentParser(argparse.ArgumentParser):
+    '''Add support for option groups, argparse.REMAINDER and arguments for formatter class.'''
     def __init__(self, *a, **k) -> None:
-        if RichHelpFormatter:
-            k.setdefault('formatter_class', RichHelpFormatter)
-        self.parents = k.get('parents', [])
+        if rich_argparse:
+            k.setdefault('formatter_class', rich_argparse.RichHelpFormatter)
+        self._parents = k.get('parents', [])
+        self._fkwargs = {
+            key: k.pop(key) for key in {'indent_increment', 'max_help_position', 'width'} & set(k)
+        }
         super().__init__(*a, **k)
+
+    def _get_formatter(self): return self.formatter_class(prog=self.prog, **self._fkwargs)
 
     def __iter__(self) -> typing.Iterator[argparse.Action]: yield from self.walk(self)
 
@@ -3679,20 +4347,25 @@ class ArgumentParser(argparse.ArgumentParser):
     def walk(cls, parser: argparse.ArgumentParser) -> typing.Iterator[argparse.Action]:
         for action in parser._actions:
             if action.nargs == argparse.PARSER:
-                for subparser in (action.choices or {}).values():
+                for subparser in (typing.cast(dict, action.choices) or {}).values():
                     yield from cls.walk(subparser) if subparser else []
             else:
                 yield action
 
     def add_subparser(self, name: str, **k) -> typing.Self:
-        if not hasattr(self, 'subparsers'):
-            self.subparsers = self.add_subparsers(title='Supported commands', metavar='')
-        k.setdefault('parents', self.parents)
+        if not hasattr(self, '_spaction'):
+            self._spaction = self.add_subparsers(title='Commands', metavar='')
+        k.update(self._fkwargs)
+        k.setdefault('parents', self._parents)
         k.setdefault('add_help', not any([
             isinstance(a, argparse._HelpAction) for p in k['parents'] for a in self.walk(p)
         ]))
         k.setdefault('description', k.get('help'))
-        return self.subparsers.add_parser(name, **k)
+        sp = self._spaction.add_parser(name, **k)
+        with suppress(AttributeError):
+            sp._optionals.title = f'{name.title()} Options'
+            sp._positionals.title = (sp._positionals.title or '').title()
+        return sp
 
     def parse_args(self, *a, **k) -> argparse.Namespace:
         args, argv = self.parse_known_args(*a, **k)
@@ -3700,14 +4373,14 @@ class ArgumentParser(argparse.ArgumentParser):
         if argv and dest in args:
             setattr(args, dest, getattr(args, dest) + argv)
         elif argv:
-            self.error(argparse._('unrecognized arguments: %s') % ' '.join(argv))
+            self.error(gettext.gettext('unrecognized arguments: %s') % ' '.join(argv))
         return args
 
     def print_help(self, *a, **k) -> None:
         console(True)
         super().print_help(*a, **k)
 
-    def error(self, *a, **k) -> None:
+    def error(self, *a, **k):
         console(True)
         super().error(*a, **k)
 
@@ -3734,37 +4407,37 @@ def make_parser() -> ArgumentParser:
         return key.strip().lower(), val.strip() if isinstance(val, str) else val
 
     class Preset(argparse.Action):
-        def __call__(self, p, ns, values, os=None):
+        def __call__(self, parser, namespace, values, option_string=None):
             try:
-                setattr(ns, self.dest, (filepath(values[0]), values[1]))
+                setattr(namespace, self.dest, (filepath(values[0]), values[1]))
             except argparse.ArgumentTypeError as e:
-                raise argparse.ArgumentError(self, e)
+                raise argparse.ArgumentError(self, str(e)) from None
 
-    version = ' '.join(APPINFO[1:])
+    vstr = ' '.join(APPINFO[1:])
     if ONEFILE and (gui := isgui()) is not None:
-        version += f' (Windows {"CG"[gui]}UI subsystem)'
+        vstr += f' (Windows {"CG"[gui]}UI subsystem)'
 
     gopt = argparse.ArgumentParser(add_help=False)
     g = gopt.add_argument_group('Global Options')
-    g.add_argument('-h', '--help', action='help', help='show this help message and exit')
-    g.add_argument('-V', '--version', action='version', version=version)
-    g.add_argument('-v', '--verbose', action='count', help='show more log message')
-    g.add_argument('-c', '--console', metavar='MODE', choices=['show', 'hide', 'auto'],
-                   help='select mode from [[i]%(choices)s[/]] (default: [i]auto[/])')
-    g.add_argument('-s', '--serial', action='store_true', help='disable concurrency')
+    g.add_argument('-h', '--help', action='help', help='show this help and exit')
+    g.add_argument('-V', '--version', action='version', version=vstr, help='show version and exit')
+    g.add_argument('-v', '--verbose', action='count', default=0, help='increase log verbosity')
+    g.add_argument('-m', '--console', metavar='MODE', choices=('show', 'hide', 'auto'),
+                   help='console mode: [i]show|hide|auto[/] (default: [i]auto[/])')
+    g.add_argument('-s', '--serial', action='store_true', help='disable concurrent execution')
 
     bopt = argparse.ArgumentParser(add_help=False)
     g = bopt.add_argument_group('Broker Options')
-    g.add_argument('--config', metavar='PATH', type=abspath, default=CFGFILE,
-                   help=f'load config from file (default: [i] {relpath(CFGFILE)}[/])')
-    g.add_argument('--preset', metavar=('FILE', 'GAME'), nargs=2, action=Preset,
+    g.add_argument('-c', '--config', metavar='PATH', type=abspath, default=CFGFILE,
+                   help=f'use config file (default: [i] {relpath(CFGFILE)}[/])')
+    g.add_argument('-P', '--preset', metavar=('FILE', 'GAME'), nargs=2, action=Preset,
                    help='load [i]GAME[/] preset from [i]FILE[/]')
-    g.add_argument('--param', type=parameter, metavar='KEY[=VAL]', nargs='+', action='extend',
-                   help='override config without saving and applied after [i]--preset[/]')
+    g.add_argument('-D', '--define', metavar='KEY[=VAL]', type=parameter, action='append',
+                   help='override config without saving')
 
     parser = ArgumentParser(
-        prog=PROJECT, parents=[gopt, bopt], description=DESCSTR,
-        add_help=False, epilog='See [cyan]<command> -h[/] for more helps'
+        prog=PROJECT, parents=[gopt, bopt], description=DESCSTR, add_help=False,
+        epilog='See [cyan]<command> -h[/] for more helps', max_help_position=26
     )
     parser.set_defaults(task=run_gui, func=None)
 
@@ -3775,11 +4448,12 @@ def make_parser() -> ArgumentParser:
     s.add_argument('--css', type=filepath, nargs='+', help='load .tcss for debugging')
     s.set_defaults(task=lambda a, b: SnapTUI(css=a.css, brok=b).run())
 
-    s = parser.add_subparser('daemon', help='run without user interface')
-    s.add_argument('--log', metavar='PATH', type=abspath, help='redirect stdout to logfile')
-    s.add_argument('--pid', metavar='PATH', nargs='?', type=abspath,
-                   const=abspath(tempfile.gettempdir()) / PROJECT.lower(),
-                   help='use and verify pidfile (default: [i]%(const)s[/])')
+    s = parser.add_subparser('daemon', help='control background process')
+    s.add_argument('--log', metavar='PATH', type=abspath, help='redirect stdout to log file')
+    s.add_argument('--pid', metavar='PATH', type=abspath, help='enforce single via pid file')
+    s.add_argument('cmd', metavar='CMD', nargs='?', choices=('start', 'status', 'stop'),
+                   help='[i]start|status|stop[/] (default: [i]status[/])')
+    s.add_argument('args', nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     s.set_defaults(task=run_daemon)
 
     s = parser.add_subparser('create', help='create a manual snapshot')
@@ -3788,8 +4462,8 @@ def make_parser() -> ArgumentParser:
     s = parser.add_subparser('restore', help='recover a snapshot to [i]SDIR[/]')
     s.add_argument('record', type=filepath, help='path to the snapshot')
     s.add_argument('member', nargs='*', help='filter files by relative path')
-    s.add_argument('--sdir', help='source directory (default: [i]SDIR[/] from record)')
-    s.set_defaults(func=lambda a, b: f'Restored {b.restore(a.record, a.member, a.sdir)}')
+    s.add_argument('--sdir', type=abspath, help='source directory (default: [i]SDIR[/] of record)')
+    s.set_defaults(func=lambda a, b: f'Restored {b.restore(a.record, *a.member, sdir=a.sdir)}')
 
     s = parser.add_subparser('export', help='export a snapshot to zip file')
     s.add_argument('record', type=filepath, help='path to the snapshot')
@@ -3808,11 +4482,12 @@ def make_parser() -> ArgumentParser:
     s.set_defaults(func=run_delete)
 
     s = parser.add_subparser('summary', help='list snapshots under backup directory')
-    s.add_argument('--size', action='store_true', help='show detail of size info')
+    s.add_argument('--check', action='store_true', help='validate blob files')
     s.set_defaults(func=run_summary)
 
-    steamcmd = shutil.which('steamcmd' + steam_cmd.suffix) or shutil.which('steamcmd')
-    steamcmd = abspath(steamcmd or f'~/.steamcmd/steamcmd{steam_cmd.suffix}')
+    cmdext = inspect.signature(steam_cmd).parameters['ext'].default
+    steamcmd = shutil.which(f'steamcmd{cmdext}') or shutil.which('steamcmd')
+    steamcmd = abspath(steamcmd or f'~/.steamcmd/steamcmd{cmdext}')
     s = parser.add_subparser('modman', help=run_modman.__doc__, parents=[gopt])
     s.add_argument('ids', metavar='ID', nargs='*', type=int,
                    help='collection or workshop IDs to download / update')
@@ -3830,7 +4505,6 @@ def make_parser() -> ArgumentParser:
     s.set_defaults(func=run_modman)
 
     s = parser.add_subparser('update', help=run_update.__doc__, parents=[gopt])
-    s.add_argument('args', nargs=argparse.REMAINDER, help='arguments to pass through')
     s.add_argument('--match', metavar='TPL',
                    default=inspect.signature(asset_name).parameters['tpl'].default,
                    help='asset template [[i]name, plat, arch, ver, ext[/]] (default %(default)s)')
@@ -3842,6 +4516,7 @@ def make_parser() -> ArgumentParser:
                    help='fetch latest release from github (default: %(default)s)')
     g.add_argument('--ppid', metavar='PID', type=int, help='parent process id to wait for')
     g.add_argument('--gen', metavar='DIR', type=abspath, help='generate version info')
+    s.add_argument('args', nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     s.set_defaults(func=run_update)
 
     s = parser.add_subparser('test', help=run_test.__doc__, parents=[gopt])
@@ -3849,11 +4524,11 @@ def make_parser() -> ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main() -> int | None:
     try:
+        args = make_parser().parse_args()
         if WINDOWS:
             signal.signal(signal.SIGBREAK, signal.default_int_handler)
-        args = make_parser().parse_args()
         console({'show': True, 'hide': False}.get(
             args.console, args.func or args.task is not run_gui
         ), ' '.join(APPINFO[:0 if args.func else 2]))
@@ -3868,8 +4543,8 @@ def main() -> int:
         brok = SnapBroker(args.config, verbose=args.verbose, srv=not args.func)
         if args.preset:
             logger.info(brok.preset(args.preset[0], args.preset[1])['result'])
-        if args.param:
-            brok.update(dict(args.param))
+        if args.define:
+            brok.update(dict(args.define))
         if not args.func:
             return args.task(args, brok)
         ts = time.perf_counter()
@@ -3884,19 +4559,20 @@ def main() -> int:
 
 __all__ = [
     # classes
-    'Path', 'PZipFile', 'SnapTUI', 'SnapGUI',
+    'Path', 'PZipFile', 'PIDFile', 'ArgumentParser', 'SnapTUI', 'SnapGUI',
     'SnapConfig', 'SnapRecord', 'SnapEngine', 'SnapRouter', 'SnapBroker',
     # contants
     'ONEFILE', 'BASEDIR', 'DATADIR', 'CFGFILE', 'POOLMAP', 'APPINFO',
     # functions
-    'load', 'dump', 'tailf', 'pidof', 'where', 'isgui',
-    'browse', 'abspath', 'capture', 'console', 'poolmap',
-    'pidfile', 'redirect', 'strftime', 'awareness',
-    'play_sound', 'size_format', 'exec_result', 'exec_command', 'line_buffer',
+    'abspath', 'getlogger', 'main',
+    'load', 'dump', 'tailf', 'pidof', 'where', 'isgui', 'console',
+    'browse', 'capture', 'poolmap', 'redirect', 'strftime', 'awareness',
+    'play_sound', 'size_format', 'tree_stat', 'tree_files',
+    'exec_result', 'exec_command', 'line_buffer', 'walk_filter',
 ]
 
 
-def __dir__() -> tuple[str]: return __all__
+def __dir__() -> list[str]: return __all__
 
 
 if __name__ == '__main__':
