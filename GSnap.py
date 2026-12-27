@@ -166,10 +166,10 @@ def abspath(path: typing.Any) -> Path:
     return Path(os.path.expandvars(str(path).strip('\'" \n\r\t'))).expanduser().resolve()
 
 
-def getmeta(root: str | Path = '.') -> tuple[str, str, str, str, str]:
+def getmeta(root: str | Path = '.', pkg: str = 'gamesnap') -> tuple[str, str, str, str, str]:
     '''Load metadata from dist-info or pyproject.toml'''
     with suppress(metadata.PackageNotFoundError, KeyError):
-        meta: dict = metadata.metadata('gamesnap').json     # case insensitive
+        meta: dict = metadata.metadata(pkg).json  # case insensitive
         for key in ('author', 'maintainer'):
             if key in meta or (email := key + '_email') in meta:
                 k, v = (key in meta) - (email in meta), f'{meta.get(key)} <{meta.get(email)}>'
@@ -230,7 +230,7 @@ def getlogger() -> logging.Logger:
     logger.addHandler(RichHandler(
         omit_repeated_times=False, show_path=False,
         markup=True, rich_tracebacks=True, tracebacks_show_locals=True,
-        log_time_format=lambda dt: RichText(f'[{dt.strftime("%X.%f")[:12]}]')  # HH:MM:SS.%3f
+        log_time_format=lambda dt: RichText(f'[{dt.strftime("%X.%f")[:-3]}]')  # HH:MM:SS.%3f
     ))
     return logger
 
@@ -679,9 +679,8 @@ class SoundContext:
                 self._proc.terminate()
             self._proc = None
         for play in self._plays:
-            with suppress(OSError, subprocess.SubprocessError):
-                with self._lock:
-                    self._proc = play(snd)
+            with suppress(OSError, subprocess.SubprocessError), self._lock:
+                self._proc = play(snd)
                 break
 
     def beep(self, freq: int, dtms: int) -> None:
@@ -825,7 +824,7 @@ def line_buffer(*cmd, check: bool = True, force: bool = True, **k) -> typing.Ite
             try:
                 yield from truthy(map(lambda t: tpl.sub('', t.rstrip()), fobj))
             except OSError as e:
-                if e.errno != 5:  # EIO is treated as EOF
+                if e.errno != 5:                            # EIO is treated as EOF
                     raise
     else:
         if not force:
@@ -923,9 +922,9 @@ class PIDFile:
                 break
         else:
             if error:
-                raise OSError('No suitable directory for PID file')
+                raise OSError('No suitable path for PID file')
             if self._mode != self.READONLY:
-                logger.error('No suitable directory for PID file')
+                logger.error('No suitable path for PID file')
 
     def _find(self, path: Path | None, name: str = f'{PROJECT}.pid') -> typing.Iterator[Path]:
         if path is not None:
@@ -948,7 +947,7 @@ class PIDFile:
         fd = os.open(path, flags, mode)
         try:
             if (st := os.fstat(fd)).st_size < 2:
-                os.ftruncate(fd, 2)             # fresh created, allocate at least 2 bytes
+                os.ftruncate(fd, 2)             # newly created, allocate at least 2 bytes
             if (st.st_mode & mode) != mode:
                 os.fchmod(fd, mode) if hasattr(os, 'fchmod') else os.chmod(path, mode)
         except OSError:
@@ -966,14 +965,16 @@ class PIDFile:
     opened = property(lambda self: self._fd != -1 and self._lock is not None)
 
     def close(self, *_, clean: bool | None = None) -> None:
+        auto = self._mode > 0 and self.owned
         if self._fd != -1:
-            with suppress(OSError):
-                os.ftruncate(self._fd, 2)
-                os.lseek(self._fd, 1, os.SEEK_SET)
-                os.write(self._fd, b'0')
+            if auto:
+                with suppress(OSError):
+                    os.ftruncate(self._fd, 2)
+                    os.lseek(self._fd, 1, os.SEEK_SET)
+                    os.write(self._fd, b'0')
             os.close(self._fd)                  # unlocked
             self._fd = -1
-        if self.path and ((self._mode > 0 and self.owned) if clean is None else clean):
+        if self.path and (auto if clean is None else clean):
             with suppress(OSError):
                 self.path.unlink(missing_ok=True)
 
@@ -981,7 +982,7 @@ class PIDFile:
         end = time.monotonic() + timeout
         while self.opened:
             with suppress(OSError):
-                self._lock()        # ty: ignore[not-callable]
+                self._lock()                    # ty: ignore[not-callable]
                 self.owner = self._pid
                 return True
             if time.monotonic() >= end:
@@ -993,7 +994,7 @@ class PIDFile:
     def unlock(self) -> None:
         if self.opened:
             with suppress(OSError):
-                self._unlock()      # ty: ignore[not-callable]
+                self._unlock()                  # ty: ignore[not-callable]
         self.owner = 0
 
     def __repr__(self) -> str:
@@ -1026,6 +1027,64 @@ class PIDFile:
         return self
 
     __exit__ = __del__ = close
+
+
+class IPCEvent:
+    '''Use Windows-Event or POSIX-Signal for inter-process event.'''
+    _k32: ctypes.CDLL | None = None
+
+    def __init__(self, name: str = PROJECT.lower()):
+        if IPCEvent._k32 is None and WINDOWS:
+            IPCEvent._k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        if not name.startswith(('Global\\', 'Local\\')) and '\\' in name:
+            name = hashlib.md5(name.encode()).hexdigest()[:8]
+        self.name = name
+
+    def wait(self, tout: float | None = None) -> bool:
+        evt, hdlr, backup = threading.Event(), None, {}
+        def handler(s, _): (evt.set(), logger.info(f'Received {signal.strsignal(s)}'))
+        try:
+            if not WINDOWS:
+                for signum in {signal.SIGINT, signal.SIGABRT} & signal.valid_signals():
+                    backup[signum] = signal.signal(signum, handler)
+            elif self._k32 is None:
+                return False
+            elif not (hdlr := self._k32.CreateEventW(None, True, False, self.name)):
+                logger.error(f'CreateEventW failed: {ctypes.get_last_error()}')
+                for signum in {signal.SIGINT, signal.SIGBREAK} & signal.valid_signals():
+                    backup[signum] = signal.signal(signum, handler)
+            elif not (rc := self._k32.WaitForSingleObject(hdlr, int(tout * 1000) if tout else 0xFFFFFFFF)):
+                self._k32.ResetEvent(hdlr)   # WAIT_OBJECT_0
+                evt.set()
+            elif rc == 0x102:               # WAIT_TIMEOUT
+                return False
+            return evt.wait(tout)
+        finally:
+            for signum, handler in backup.items():
+                signal.signal(signum, handler)
+            if WINDOWS and self._k32 and hdlr:
+                self._k32.CloseHandle(hdlr)
+
+    def send(self, pid: int, stop: bool = False) -> None:
+        if self._k32 is None:
+            if not WINDOWS:
+                os.kill(pid, signal.SIGINT)
+            return
+        if not (hdlr := self._k32.OpenEventW(0x02, False, self.name)):  # nobody waiting
+            logger.warning(f'OpenEventW failed: {ctypes.get_last_error()}')
+        else:
+            try:
+                return self._k32.SetEvent(hdlr) and None or None
+            except Exception:
+                logger.error(f'SetEvent failed: {ctypes.get_last_error()}')
+            finally:
+                self._k32.CloseHandle(hdlr)
+        try:
+            os.kill(pid, signal.CTRL_C_EVENT)
+        except (AttributeError, OSError, SystemError) as e:
+            if isinstance(e, SystemError):
+                logger.error(str(e), exc_info=e)
+            stop and os.kill(pid, signal.SIGTERM)
 
 
 class PZipFile(zipfile.ZipFile):
@@ -2277,7 +2336,7 @@ class UIMixin:
         sized: RichPixels | ImageTk.PhotoImage | None = None
 
         def load(self, e: Image.Image | Path | bool) -> bool:
-            '''return True if image loaded for preview, else False'''
+            '''Return True if image loaded for preview, else False'''
             if isinstance(e, Image.Image):                          # show screenshot
                 if hasattr(e, 'filename'):
                     return self.load(abspath(e.filename))
@@ -2299,7 +2358,7 @@ class UIMixin:
             return self.image is not None
 
         def fit(self, W: int, H: int) -> tuple[int, int]:
-            '''return size of the thumbnail to keep ratio for preview'''
+            '''Return size of the thumbnail to keep ratio for preview'''
             if not self.image:
                 return (W, H)
             w, h = self.image.size
@@ -2658,19 +2717,19 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         yield textual.widgets.Footer()
 
     def slog(self, *a, **k) -> None:
-        '''display message on RichLog'''
+        '''Display message on RichLog'''
         self.query_one('#slog', textual.widgets.RichLog) \
             .write(' '.join([strftime(fmt='[%X]'), *map(str, a)]), **k)
 
     def set_state(self, w: str | textual.widget.Widget, enable: typing.Any) -> bool:
-        '''enable or disable a widget'''
+        '''Enable or disable a widget'''
         if isinstance(w, str):
             w = self[w]
         w.disabled = not enable
         return bool(enable)
 
     def sync_snaplist(self, force: bool = False) -> None:
-        '''update snapshots in datatable'''
+        '''Update snapshots in datatable'''
         table = self.query_one('#snap #table', textual.widgets.DataTable)
         if force:
             table.clear()
@@ -2689,7 +2748,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
             header.label = RichText('')
 
     def sync_process(self, auto: bool | None = None) -> None:
-        '''update process name and button style after optional toggle'''
+        '''Update process name and button style after optional toggle'''
         if auto is not None:
             self.brok.toggle_mode(auto)
         if isinstance(self.brok.start, bool) or not self.brok.proc:
@@ -2701,7 +2760,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
         self['#proc'].styles.color = self['#lproc'].styles.color = getattr(self.current_theme, p)
 
     def sync_buttons(self) -> None:
-        '''update button states'''
+        '''Update button states'''
         self.set_state('#browse-sdir', self.brok.sdir.is_dir())
         self.set_state('#browse-bdir', self.brok.bdir.is_dir())
         for widget in self['#list .btns'].children:
@@ -2788,7 +2847,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
     @textual.on(textual.widgets.Switch.Changed)
     @textual.on(textual.widgets.RadioButton.Changed)
     def on_config(self, evt: textual.message.Message) -> None:
-        '''sync between UI and config data'''
+        '''Sync between UI and config data'''
         if self.screen != self.default_screen:
             return
         widget = typing.cast(textual.widgets.RadioButton, evt.control)
@@ -2822,7 +2881,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
 
     @textual.on(textual.events.Resize)
     def on_preview(self, e: textual.events.Resize | Image.Image | Path | bool = False) -> None:
-        '''preview image of snapshot specified by SnapConfig.preview_filepath'''
+        '''Preview image of snapshot specified by SnapConfig.preview_filepath'''
         if not RichPixels:
             return
         pimg = self.query_one('#pimg', textual.widgets.Static)
@@ -2848,7 +2907,7 @@ class SnapTUI(textual.app.App, UIMixin, TUIMixin):
 
     @textual.work(thread=True)
     def on_service(self, wid: str, task: typing.Callable[..., Path], *a, **k) -> None:
-        '''run the service in a separate thread'''
+        '''Run the service in a separate thread'''
         pbar = self.query_one('#pbar', textual.widgets.ProgressBar)
         self.set_state('#' + wid, False)
         ts = time.perf_counter()
@@ -2981,7 +3040,7 @@ class SnapGUI(ttk.Window, UIMixin):
         self.on_visible(visible)
 
     def _set_app_user_model_id(self) -> None:
-        '''overwrite ttkbootstrap.window.App._set_app_user_model_id'''
+        '''Override ttkbootstrap.window.App._set_app_user_model_id'''
         if not WINDOWS:
             return
         with suppress(Exception):
@@ -3215,23 +3274,21 @@ class SnapGUI(ttk.Window, UIMixin):
         else:
             func(*args)
 
-    def log(
-        self, msg: typing.Any = '', style: str = 'info', timeout: int = 8000, history: bool = False
-    ) -> None:
-        '''display message on status label for specified timeout'''
+    def log(self, msg = '', style: str = 'info', tout: int = 8000, hist: bool = False) -> None:
+        '''Display message on status label for specified timeout in milliseconds'''
         if msg:
             if style in ['notify', 'warning', 'danger'] and self.tray.visible > self.visible:
                 self.tray.notify(msg)
             self.stat.config(bootstyle='info' if style == 'notify' else style, text=str(msg))
-        if history and msg:
+        if hist and msg:
             self.set_state(self.logs._text, True)
             self.logs.insert('end', f'[{strftime()}] {msg}\n')
             self.logs.see('end')
             self.set_state(self.logs._text, False)
-        if timeout:
+        if tout:
             if hasattr(self, '_logid'):
                 self.after_cancel(self._logid)
-            self._logid = self.after(timeout, self.log, self('ready'), 'primary', 0)
+            self._logid = self.after(tout, self.log, self('ready'), 'primary', 0)
 
     def report_callback_exception(self, *args) -> None:  # ty: ignore[incompatible-mutable-override]
         '''override to log exceptions'''
@@ -3243,7 +3300,7 @@ class SnapGUI(ttk.Window, UIMixin):
         else:
             msg = f'{self("error")}: {args[1]}'
             super().report_callback_exception(*args)
-        self.log(msg, 'danger', history=True)
+        self.log(msg, 'danger', hist=True)
 
     def set_state(self, w: str | tk.Widget, enable: typing.Any) -> bool:
         '''enable or disable a widget'''
@@ -3427,7 +3484,7 @@ class SnapGUI(ttk.Window, UIMixin):
         self.place_window_center()
         self.minsize(self.winfo_width(), self.winfo_height())
         self.brok.on_snaps(self.sync_snaplist)
-        self.log(timeout=1)
+        self.log(tout=1)
         if MACOSYS:
             self.createcommand('tk::mac::ReopenApplication', self.deiconify)
             self.tray.run_detached(lambda icon: setattr(icon, 'visible', self.brok.tray))
@@ -3472,7 +3529,7 @@ class SnapGUI(ttk.Window, UIMixin):
                 self.sync_snaplist(True)
                 self.sync_language()
                 self.sync_process()
-                self.log(timeout=1)
+                self.log(tout=1)
             elif key == 'proc':
                 self.sync_process(True)
             elif key == 'watch':
@@ -3484,9 +3541,9 @@ class SnapGUI(ttk.Window, UIMixin):
             elif key == 'tray':
                 self.tray.visible = val
             self.tray.visible and self.tray.update_menu()
-            self.log(f'{self(key)} = {val}', history=True)
+            self.log(f'{self(key)} = {val}', hist=True)
         except Exception as e:
-            self.log(e, 'danger', history=True)
+            self.log(e, 'danger', hist=True)
         finally:
             self.after(50, lambda: self.vars[key].set(self.brok[key]))  # sync back to UI
 
@@ -3590,10 +3647,10 @@ class SnapGUI(ttk.Window, UIMixin):
             self.log(f'{self(title)}', 'notify')
             self.set_state(widget, False)
             ts = time.perf_counter()
-            path = task(*a, **k, log=lambda p, c: self.log(f'{c:7.2%} {p}', timeout=0))
+            path = task(*a, **k, log=lambda p, c: self.log(f'{c:7.2%} {p}', tout=0))
             dt = time.perf_counter() - ts
             self.set_state(widget, True)
-            self.log(f'{self(title)}: {path} ({dt:.2f}s)', 'notify', history=True)
+            self.log(f'{self(title)}: {path} ({dt:.2f}s)', 'notify', hist=True)
             self.brok.on_snaps(True)
             if 'create' not in widget and 'delete' not in widget:
                 self.sync_buttons()
@@ -3642,7 +3699,7 @@ class SnapGUI(ttk.Window, UIMixin):
 
 
 def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, float, str, int, Path]]]:
-    '''search mods under root and filter by optional game id'''
+    '''Search mods under root and filter by optional game id'''
     gstr = gid and str(gid) or ''
     mods, cache = {}, {}
     for acf in root.parent.glob('appworkshop_*.acf'):
@@ -3660,7 +3717,10 @@ def find_mods(root: Path, gid: int = 0) -> dict[int, list[tuple[int, float, str,
             if not workshop.is_dir() or not workshop.name.isdigit():
                 continue
             wid = int(workshop.name)
-            for mod in (workshop / 'mods').iterdir():
+            for mod in workshop.glob('**/*.zip'):
+                st = mod.stat()
+                lst.append((wid, st.st_mtime, mod.stem, st.st_size, mod))
+            for mod in workshop.glob('mods/*'):
                 if not mod.is_dir():
                     continue
                 if workshop.name in cache:
@@ -3725,17 +3785,17 @@ def steam_post(api: str, data: dict, timeout: int = 3) -> dict:
 
 
 def local_link(path: str | Path, title: typing.Any = None) -> str:
-    '''markup for local files or folders'''
+    '''Generate markup for local files or folders'''
     return f'[link={abspath(path).as_uri()}]{title or path}[/link]'
 
 
 def steam_link(id: int, title: typing.Any = None) -> str:
-    '''markup for steam collection / workshop page'''
+    '''Generate markup for steam collection / workshop page'''
     return f'[link=https://steamcommunity.com/sharedfiles/filedetails/?id={id}]{title or id}[/link]'
 
 
 def query_wids(*ids: int) -> typing.Iterator[int]:
-    '''query steam workshop ids from collection id'''
+    '''Query steam workshop ids from collection id'''
     if not ids:
         return
     req = {'collectioncount': len(ids)}
@@ -3753,7 +3813,7 @@ def query_wids(*ids: int) -> typing.Iterator[int]:
 
 
 def query_gids(*ids: int) -> typing.Iterator[tuple[int, int]]:
-    '''query steam game id from workshop id'''
+    '''Query steam game id from workshop id'''
     if not ids:
         return
     req = {'itemcount': len(ids)}
@@ -3771,7 +3831,7 @@ def query_gids(*ids: int) -> typing.Iterator[tuple[int, int]]:
 
 
 def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
-    '''list or download steam workshops'''
+    '''List or download steam workshops'''
     if not args.mdir:
         args.mdir = args.exec.parent
     mparts, sparts = args.mdir.parts, Path('steamapps/workshop/content').parts
@@ -3844,7 +3904,7 @@ def run_modman(args: argparse.Namespace, _: SnapBroker) -> None:
             args.gid = list(games)[0]
         elif not args.gid:
             return logger.warning(f'Choose game ID from {list(games)}')
-        mods = {path: name for _, _, name, _, path in games[args.gid]}
+        mods = {path: name for _, _, name, _, path in games[args.gid] if path.is_dir()}
         olds = {m.name for m in os.scandir(args.copy) if m.is_dir()}
         logger.info(f'Syncing {len(mods)} mods for game {args.gid}')
         with poolmap(mods) as pmap:
@@ -3914,6 +3974,7 @@ except Exception:
 
 
 def asset_name(tpl: str = '{name}-{ver}-{plat}-{arch}{ext}', **k) -> str:
+    '''Render asset name (e.g. foo-1.0.0-windows-amd64.exe)'''
     system, machine = platform.system().lower(), platform.machine().lower()
     if machine in ('arm', 'armv8', 'aarch64'):
         machine = 'arm64'
@@ -3926,7 +3987,7 @@ def asset_name(tpl: str = '{name}-{ver}-{plat}-{arch}{ext}', **k) -> str:
 
 
 def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
-    '''check and download updates'''
+    '''Check and download updates'''
     current = abspath(sys.argv[0])  # follow symlink
     if args.gen:
         if not ONEFILE:
@@ -4056,7 +4117,7 @@ def run_update(args: argparse.Namespace, _: SnapBroker) -> None:
 
 
 def run_pack(*_) -> None:
-    '''find and rename and test artifacts'''
+    '''Find and rename and test artifacts'''
     dist, bsrc = (BASEDIR / 'dist').mkdirp(), BASEDIR / 'build' / PROJECT
     bdst, bzip = dist / asset_name(), dist / asset_name(ext='.zip')
     for src in bsrc.parent.iterdir():                   # filter installers
@@ -4089,7 +4150,7 @@ def run_pack(*_) -> None:
 
 
 def run_test(*_) -> int:
-    '''self-test and report errors'''
+    '''Do self-test and report errors'''
     with tempfile.TemporaryDirectory() as folder:
         base = Path(folder)
         sdir = base / 'src'
@@ -4253,16 +4314,8 @@ def run_daemon(args: argparse.Namespace, brok: SnapBroker) -> None:
         if not (pid := pidfile.owner) or pidfile.owned:
             return print(f'Unknown owner: {pidfile}')  # this should not happen
         if args.cmd != 'stop':
-            return print(f'Daemon is running: PID {pid}')
-        name = f'{PROJECT.lower()}-{hashlib.md5(str(pidfile.path).encode()).hexdigest()[:8]}'
-        if not WINDOWS:
-            os.kill(pid, signal.SIGINT)
-        elif (hdlr := ctypes.windll.kernel32.OpenEventW(0x02, False, name)):
-            ctypes.windll.kernel32.SetEvent(hdlr)
-            ctypes.windll.kernel32.CloseHandle(hdlr)
-        else:
-            logger.error(f'OpenEventW failed: {ctypes.get_last_error()}')
-            os.kill(pid, signal.SIGTERM)
+            return print(f'Daemon is running: PID {pid} {"" if args.pid else pidfile.path}')
+        IPCEvent(f'{PROJECT.lower()}-{pidfile.path}').send(pid, stop=True)
         if pidfile.lock(3):         # daemon not stopped
             print(f'Daemon at {pid} stopped')
         elif pidfile.owner and not pidfile.owned:
@@ -4282,42 +4335,47 @@ def run_daemon(args: argparse.Namespace, brok: SnapBroker) -> None:
         os.chdir('/')
     elif not WINDOWS:
         return print('Daemonize is not supported')
-    elif '--daemonize' not in args.args:
+    elif args.ppid is None:
         if ONEFILE:
-            cmd = [sys.executable if getattr(sys, 'frozen', False) else sys.argv[0]]
+            cmd = [sys.executable if getattr(sys, 'frozen', False) else abspath(sys.argv[0])]
         else:
             cmd = [sys.executable, abspath(__file__)]
+        argv = sys.argv[1:] + ['--ppid', str(os.getpid())]
         proc = exec_command(
-            *cmd, *sys.argv[1:], '--daemonize',
-            cwd=os.environ.get('SYSTEMROOT'),
+            *cmd, *argv,
+            close_fds=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            close_fds=True,
-            startupinfo=subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW,
-                                               wShowWindow=subprocess.SW_HIDE),
-            creationflags=subprocess.DETACHED_PROCESS \
-                        | subprocess.CREATE_NO_WINDOW \
-                        | subprocess.CREATE_NEW_PROCESS_GROUP,
+            startupinfo=subprocess.STARTUPINFO(
+                dwFlags=subprocess.STARTF_USESHOWWINDOW,
+                wShowWindow=subprocess.SW_HIDE
+            ),
+            creationflags=(
+                subprocess.DETACHED_PROCESS |
+                subprocess.CREATE_NO_WINDOW |
+                subprocess.CREATE_NEW_PROCESS_GROUP
+            ),
         )
-        # should we wait for the daemon to start? sleep(3) for bootstrap and then try lock pidfile
-        return print(f'Daemon is running: PID {proc.pid}')
+        IPCEvent(name=f'{PROJECT.lower()}-daemon').wait(tout=1)  # wait for daemon start
+        with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+            if not (cs := psutil.Process(proc.pid).children(recursive=True)):
+                pid = proc.pid
+            else:
+                cs.sort(key=lambda p: p.create_time(), reverse=True)
+                for c in cs:
+                    if c.cmdline()[-len(argv):] == argv:
+                        pid = c.pid
+                        break
+                else:
+                    return print(f'No process found with cmdline {argv}')
+        return print(f'Daemon is running: PID {pid}')
     with redirect(args.log), PIDFile(args.pid) as pidfile:
-        run = threading.Event()
-        name = f'{PROJECT.lower()}-{hashlib.md5(str(pidfile.path).encode()).hexdigest()[:8]}'
-        def handler(s, _): (run.set(), print(f'Received {signal.strsignal(s)}, exiting'))
-        if not WINDOWS:
-            for signum in {signal.SIGINT, signal.SIGABRT} & signal.valid_signals():
-                signal.signal(signum, handler)
-        elif not (hdlr := ctypes.windll.kernel32.CreateEventW(None, True, False, name)):
-            logger.error(f'CreateEventW failed: {ctypes.get_last_error()}')
-            for signum in {signal.SIGINT, signal.SIGBREAK} & signal.valid_signals():
-                signal.signal(signum, handler)
-        elif ctypes.windll.kernel32.WaitForSingleObject(hdlr, 0xFFFFFFFF) == 0:  # WAIT_OBJECT_0
-            ctypes.windll.kernel32.ResetEvent(hdlr)
-            ctypes.windll.kernel32.CloseHandle(hdlr)
-            run.set()
-        run.wait()
+        if os.path.isdir(cwd := os.environ.get('SYSTEMROOT', os.environ.get('HOME', ''))):
+            with suppress(OSError):
+                os.chdir(cwd)
+        IPCEvent(f'{PROJECT.lower()}-daemon').send(args.ppid)
+        IPCEvent(f'{PROJECT.lower()}-{pidfile.path}').wait()
 
 
 def run_gui(_: argparse.Namespace, brok: SnapBroker) -> None:
@@ -4451,9 +4509,9 @@ def make_parser() -> ArgumentParser:
     s = parser.add_subparser('daemon', help='control background process')
     s.add_argument('--log', metavar='PATH', type=abspath, help='redirect stdout to log file')
     s.add_argument('--pid', metavar='PATH', type=abspath, help='enforce single via pid file')
+    s.add_argument('--ppid', type=int, help=argparse.SUPPRESS)
     s.add_argument('cmd', metavar='CMD', nargs='?', choices=('start', 'status', 'stop'),
                    help='[i]start|status|stop[/] (default: [i]status[/])')
-    s.add_argument('args', nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     s.set_defaults(task=run_daemon)
 
     s = parser.add_subparser('create', help='create a manual snapshot')
@@ -4505,17 +4563,17 @@ def make_parser() -> ArgumentParser:
     s.set_defaults(func=run_modman)
 
     s = parser.add_subparser('update', help=run_update.__doc__, parents=[gopt])
-    s.add_argument('--match', metavar='TPL',
-                   default=inspect.signature(asset_name).parameters['tpl'].default,
-                   help='asset template [[i]name, plat, arch, ver, ext[/]] (default %(default)s)')
-    s.add_argument('--force', action='store_true', help='force update to legacy versions')
-    s.add_argument('--keep', action='store_true', help='do not clean up old versions')
     g = s.add_mutually_exclusive_group()
+    g.add_argument('--gen', metavar='DIR', type=abspath, help='generate version info')
     g.add_argument('--url', type=urlparse, help='fetch latest version from URL')
     g.add_argument('--repo', metavar=('USER', 'REPO'), nargs=2, default=REPOURL.split('/')[-2:],
                    help='fetch latest release from github (default: %(default)s)')
-    g.add_argument('--ppid', metavar='PID', type=int, help='parent process id to wait for')
-    g.add_argument('--gen', metavar='DIR', type=abspath, help='generate version info')
+    g.add_argument('--ppid', metavar='PID', type=int, help=argparse.SUPPRESS)
+    s.add_argument('--keep', action='store_true', help='do not clean up old versions')
+    s.add_argument('--force', action='store_true', help='force update to legacy versions')
+    s.add_argument('--match', metavar='TPL',
+                   default=inspect.signature(asset_name).parameters['tpl'].default,
+                   help='asset template [[i]name, plat, arch, ver, ext[/]] (default %(default)s)')
     s.add_argument('args', nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     s.set_defaults(func=run_update)
 
@@ -4559,7 +4617,7 @@ def main() -> int | None:
 
 __all__ = [
     # classes
-    'Path', 'PZipFile', 'PIDFile', 'ArgumentParser', 'SnapTUI', 'SnapGUI',
+    'Path', 'PIDFile', 'IPCEvent', 'PZipFile', 'SnapTUI', 'SnapGUI',
     'SnapConfig', 'SnapRecord', 'SnapEngine', 'SnapRouter', 'SnapBroker',
     # contants
     'ONEFILE', 'BASEDIR', 'DATADIR', 'CFGFILE', 'POOLMAP', 'APPINFO',
@@ -4572,7 +4630,7 @@ __all__ = [
 ]
 
 
-def __dir__() -> list[str]: return __all__
+def __dir__() -> list[str]: return __all__ + [i for i in globals() if i.startswith('__')]
 
 
 if __name__ == '__main__':
